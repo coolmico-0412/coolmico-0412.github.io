@@ -1,9 +1,22 @@
 /* ══════════════════════════════════════════
-   POS Service Worker  v1.2.17
+   POS Service Worker  v1.2.18
    HTML  → Network First（永遠取最新版）
    SDK   → Cache First（省流量）
    Fonts → Stale While Revalidate
    ──────────────────────────────────────────
+   v1.2.18（程式碼健檢第二輪；本檔實質變動，其餘見 POS.html CHANGELOG v1.2.18）
+     1. [Bug] 非 GET 請求（Firebase Auth 登入、ImgBB 收據上傳等 POST）原本也走
+        e.respondWith(fetch(request))，白白經過 SW 一手；改為直接 return，
+        交還瀏覽器預設處理
+     2. [Bug] Firebase RTDB / Auth / ImgBB 完全不再攔截。原本 RTDB 以 Network First
+        處理並把 GET 回應寫入快取：長輪詢（WebSocket 被擋時的備援）每次請求網址都不同，
+        會讓快取無限膨脹；離線時還會回傳假的 503 JSON 讓 SDK 誤判。同步移除已無用途的
+        networkFirst() 與 FB_CACHE
+     3. [Bug] install 的 cache.addAll() 是「全有或全無」：任何一個圖示 404，整批預快取
+        都失敗，卻被 .catch 吞掉，SW 照樣安裝成功但離線時什麼都沒有。
+        改為逐一 cache.add + allSettled，缺圖示不再拖垮 POS.html 本身的預快取
+     4. [Bug] staleWhileRevalidate 的背景更新沒交給 waitUntil，SW 可能在更新寫入快取前
+        就被瀏覽器終止；補上 evt.waitUntil
    v1.2.17（本週交易明細「品項摘要」平板/電腦模式不再截斷，
             SW 本身無邏輯變動，僅提升版號以促使已安裝的 PWA
             儘快取得更新後的 POS.html）
@@ -101,12 +114,18 @@
    ★ 維護人員注意：每次修改請將版本最後數字 +1，
      並在 CHANGELOG 補充說明異動內容。
    ══════════════════════════════════════════ */
-const VER          = 'pos-v1.2.17';
+const VER          = 'pos-v1.2.18';
 const STATIC_CACHE = `pos-static-${VER}`;
 const FONT_CACHE   = `pos-fonts-${VER}`;
-const FB_CACHE     = `pos-firebase-${VER}`;
-const ALL_CACHES   = [STATIC_CACHE, FONT_CACHE, FB_CACHE];
+const ALL_CACHES   = [STATIC_CACHE, FONT_CACHE];
 const CACHE_PREFIX = 'pos-';
+
+// 即時資料 / 第三方 API：完全不經 Service Worker
+const BYPASS_HOSTS = [
+  'firebasedatabase.app', 'firebaseio.com',
+  'firebase.googleapis.com', 'identitytoolkit.googleapis.com', 'securetoken.googleapis.com',
+  'api.imgbb.com',
+];
 
 const PRECACHE = [
   './POS.html',
@@ -123,7 +142,10 @@ self.addEventListener('install', e => {
   console.log('[POS-SW] install', VER);
   e.waitUntil(
     caches.open(STATIC_CACHE)
-      .then(c => c.addAll(PRECACHE))
+      .then(c => Promise.allSettled(PRECACHE.map(u => c.add(u))))
+      .then(rs => rs.forEach((r, i) => {
+        if (r.status === 'rejected') console.warn('[POS-SW] precache failed:', PRECACHE[i]);
+      }))
       .then(() => self.skipWaiting())
       .catch(() => self.skipWaiting())
   );
@@ -146,15 +168,12 @@ self.addEventListener('activate', e => {
 /* ── Fetch ── */
 self.addEventListener('fetch', e => {
   const { request } = e;
-  if (request.method !== 'GET') { e.respondWith(fetch(request)); return; }
+  // 非 GET（Firebase Auth / ImgBB 上傳等 POST）不攔截，交還瀏覽器預設處理
+  if (request.method !== 'GET') return;
   const url = new URL(request.url);
 
-  // Firebase RTDB → Network First
-  if (url.hostname.includes('firebasedatabase.app') ||
-      url.hostname.includes('firebase.googleapis.com')) {
-    e.respondWith(networkFirst(request, FB_CACHE, 10000));
-    return;
-  }
+  // Firebase RTDB / Auth / ImgBB → 不攔截（即時資料不該被快取）
+  if (BYPASS_HOSTS.some(h => url.hostname === h || url.hostname.endsWith('.' + h))) return;
   // Firebase SDK (gstatic) → Cache First
   if (url.hostname === 'www.gstatic.com') {
     e.respondWith(cacheFirst(request, STATIC_CACHE));
@@ -162,7 +181,7 @@ self.addEventListener('fetch', e => {
   }
   // Google Fonts CSS → Stale While Revalidate
   if (url.hostname === 'fonts.googleapis.com') {
-    e.respondWith(staleWhileRevalidate(request, FONT_CACHE));
+    e.respondWith(staleWhileRevalidate(request, FONT_CACHE, e));
     return;
   }
   // Google Fonts 字型 → Cache First
@@ -179,7 +198,7 @@ self.addEventListener('fetch', e => {
   e.respondWith(cacheFirst(request, STATIC_CACHE));
 });
 
-/* ── Network First ── */
+/* ── 逾時 fetch ── */
 async function fetchWithTimeout(req, timeout = 8000) {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), timeout);
@@ -189,18 +208,6 @@ async function fetchWithTimeout(req, timeout = 8000) {
     clearTimeout(t);
   }
 }
-
-async function networkFirst(req, cache, timeout = 10000) {
-    try {
-      const res = await fetchWithTimeout(req, timeout);
-      if (res.ok) (await caches.open(cache)).put(req, res.clone());
-      return res;
-    } catch(e) {
-      return (await caches.match(req)) ||
-        new Response(JSON.stringify({ offline:true }), { status:503,
-          headers:{'Content-Type':'application/json'} });
-    }
-  }
 
 /* ── Network First HTML（含離線 fallback）── */
 async function networkFirstHTML(req, cache, timeout = 4500) {
@@ -245,12 +252,13 @@ async function cacheFirst(req, cache) {
 }
 
 /* ── Stale While Revalidate ── */
-async function staleWhileRevalidate(req, cache) {
+async function staleWhileRevalidate(req, cache, evt) {
   const cached = await caches.match(req);
   const update = fetch(req).then(async r => {
     if (r.ok) (await caches.open(cache)).put(req, r.clone());
     return r;
   }).catch(() => cached);
+  if (cached && evt) evt.waitUntil(update); // 讓背景更新跑完，避免 SW 提早被終止
   return cached || update;
 }
 

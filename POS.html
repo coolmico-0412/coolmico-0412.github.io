@@ -1165,26 +1165,6 @@ body.pwa-offline .pwa-update-bar.show {
 </div>
 
 
-<!-- ═══ Modal: 報表明細 ═══ -->
-<div class="overlay" id="m-drill">
-  <div class="mbox">
-    <div class="m-title" id="drill-title">銷售明細</div>
-    <div class="m-sub" id="drill-sub"></div>
-    <table class="drill-table">
-      <thead><tr><th>品項名稱</th><th class="num">銷售數量</th><th class="num">小計</th></tr></thead>
-      <tbody id="drill-body"></tbody>
-    </table>
-    <div class="drill-total">
-      <div class="dl">合計收入</div>
-      <div class="dr" id="drill-total-amt"></div>
-    </div>
-    <div class="m-acts" style="margin-top:14px">
-      <button class="btn btn-accent" style="flex:1" onclick="closeModal('m-drill')">關閉</button>
-    </div>
-  </div>
-</div>
-
-
 <!-- ═══ Modal: Firebase 設定 ═══ -->
 <div class="overlay" id="m-firebase">
   <div class="mbox" style="width:500px">
@@ -1244,18 +1224,6 @@ body.pwa-offline .pwa-update-bar.show {
 <div id="toast"></div>
 
 <script>
-// ═══ ZXing 載入 ═══
-(function(){
-  const s=document.createElement('script');
-  s.src='https://unpkg.com/@zxing/library@0.20.0/umd/index.min.js';
-  s.onerror=()=>{
-    const s2=document.createElement('script');
-    s2.src='https://cdn.jsdelivr.net/npm/@zxing/library@0.19.2/umd/index.min.js';
-    document.head.appendChild(s2);
-  };
-  document.head.appendChild(s);
-})();
-
 // ═══ 分類定義（泰文前 中文後）═══
 const CATEGORIES = [
   {id:'frozen',   icon:'🧊', th:'อาหารแช่แข็ง',           zh:'冷凍食品'},
@@ -1270,10 +1238,6 @@ const CATEGORIES = [
 function getCatLabel(catId){
   const c=CATEGORIES.find(x=>x.id===catId);
   return c ? c.th+' '+c.zh : '';
-}
-function getCatIcon(catId){
-  const c=CATEGORIES.find(x=>x.id===catId);
-  return c ? c.icon : '📦';
 }
 function buildCatOptions(selectId, selectedId){
   const sel=document.getElementById(selectId); if(!sel)return;
@@ -1429,6 +1393,18 @@ async function pickDataFile(){
 }
 
 // ═══ 資料層 ═══
+// ── 安全寫入 localStorage ──
+// 容量已滿（QuotaExceededError）或被瀏覽器禁用時回傳 false 並提示。
+// 先前直接 setItem 會丟出未處理例外：結帳流程在 closeReview() 之後才失敗，
+// 交易遺失但畫面卻已回到收銀台，收銀員完全不知情。
+function lsSet(key,val){
+  try{localStorage.setItem(key,val);return true;}
+  catch(e){
+    console.error('[POS] localStorage 寫入失敗:',key,e);
+    showToast('⚠ 儲存失敗：裝置儲存空間已滿，請先匯出並清理舊資料','err');
+    return false;
+  }
+}
 function getProds(){try{const s=localStorage.getItem('pos_products');if(s)return JSON.parse(s);}catch(e){}localStorage.setItem('pos_products',JSON.stringify(DEFAULT_PRODUCTS));return{...DEFAULT_PRODUCTS};}
 function getRawProdOrder(){try{const a=JSON.parse(localStorage.getItem(PROD_ORDER_KEY)||'[]');return Array.isArray(a)?a.map(String):[];}catch(e){return[];}}
 function getProdOrder(prods=getProds()){
@@ -1440,17 +1416,39 @@ function getProdOrder(prods=getProds()){
   if(order.length!==raw.length||order.length!==keys.length||order.some((bc,i)=>bc!==raw[i]))localStorage.setItem(PROD_ORDER_KEY,JSON.stringify(order));
   return order;
 }
-function saveProdOrder(order){localStorage.setItem(PROD_ORDER_KEY,JSON.stringify(order));_scheduleSave();}
-function saveProds(o){localStorage.setItem('pos_products',JSON.stringify(o));getProdOrder(o);_scheduleSave();}
+function saveProdOrder(order){
+  if(!lsSet(PROD_ORDER_KEY,JSON.stringify(order)))return false;
+  _scheduleSave();fbScheduleSave('product_order');
+  return true;
+}
+function saveProds(o){
+  if(!lsSet('pos_products',JSON.stringify(o)))return false;
+  // getProdOrder() 會把新商品補進排序；若排序因此改變，也要同步 pos/product_order
+  // （舊版只同步 products，新增商品後其他裝置的排序會與本機不一致）
+  const before=getRawProdOrder().join('\u0000');
+  const after=getProdOrder(o).join('\u0000');
+  _scheduleSave();fbScheduleSave('products');
+  if(before!==after)fbScheduleSave('product_order');
+  return true;
+}
 function getNobcProds(){try{return JSON.parse(localStorage.getItem('pos_nobc_products')||'[]');}catch(e){return[];}}
-function saveNobcProds(a){localStorage.setItem('pos_nobc_products',JSON.stringify(a));_scheduleSave();}
+function saveNobcProds(a){
+  if(!lsSet('pos_nobc_products',JSON.stringify(a)))return false;
+  _scheduleSave();fbScheduleSave('nobc_products');
+  return true;
+}
 function getTx(){try{return JSON.parse(localStorage.getItem('pos_transactions')||'[]');}catch(e){return[];}}
-function saveTx(a){localStorage.setItem('pos_transactions',JSON.stringify(a));_scheduleSave();}
+function saveTx(a){
+  if(!lsSet('pos_transactions',JSON.stringify(a)))return false;
+  _scheduleSave();fbScheduleSave('transactions');
+  return true;
+}
 
 // ═══ 全域狀態 ═══
 let cart=[], scanning=false, codeReader=null;
 let isCreditSale=false; // 賒帳：此筆交易是否為賒帳（勾選「賒帳」時，總計 ×1.1）
 let pendingBC=null, editingBC=null;
+let heldCarts=[]; // [{id, items, savedAt, isCredit}]
 let lastCode='', lastCodeTime=0;
 const DEBOUNCE=1000; // 1秒內同一條碼只接受一次
 let allowNewBc=false;
@@ -1468,8 +1466,6 @@ function isValidBarcode(code){
   //   將永遠無法同步雲端且僅顯示「儲存失敗」，不易察覺 → 改為直接拒收此類條碼。
   return /^[A-Za-z0-9\-\+\%\* ]+$/.test(code);
 }
-// 向下相容（舊呼叫點改用 isValidBarcode）
-const isEAN13 = isValidBarcode;
 
 function h(value){
   return String(value ?? '').replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
@@ -1503,56 +1499,106 @@ function grandTotal(sub){
   }
 
 // EAN-13 checksum 檢查（僅用於新增商品欄位的額外提示，非強制）
-function checkEAN13(code){
-  if(!/^\d{13}$/.test(code))return false;
-  let sum=0;
-  for(let i=0;i<12;i++)sum+=parseInt(code[i])*(i%2===0?1:3);
-  return (10-(sum%10))%10===parseInt(code[12]);
-}
 
 // ═══ 掃描器 ═══
+// ★ v1.2.18：ZXing 改為「相機模式且瀏覽器無 BarcodeDetector 時」才延遲載入。
+//   舊版每次開啟 App 都先下載 ZXing（數百 KB），即使使用硬體掃描器或瀏覽器本身支援原生偵測也用不到。
+const ZXING_SRCS=[
+  'https://unpkg.com/@zxing/library@0.20.0/umd/index.min.js',
+  'https://cdn.jsdelivr.net/npm/@zxing/library@0.19.2/umd/index.min.js',
+];
+let _zxingPromise=null;
+async function loadZXing(){
+  if(typeof ZXing!=='undefined')return;
+  if(!_zxingPromise){
+    _zxingPromise=(async()=>{
+      let lastErr;
+      for(const src of ZXING_SRCS){
+        try{
+          await new Promise((res,rej)=>{
+            const s=document.createElement('script');
+            s.src=src;s.onload=res;
+            s.onerror=()=>{s.remove();rej(new Error('load failed: '+src));};
+            document.head.appendChild(s);
+          });
+          return;
+        }catch(e){lastErr=e;}
+      }
+      throw lastErr;
+    })().catch(e=>{_zxingPromise=null;throw e;}); // 失敗後允許下次重試
+  }
+  return _zxingPromise;
+}
+
+// 掃描迴圈「世代」：每次 start/stop 遞增，舊迴圈發現世代不符就自行結束。
+// 舊版只靠 scanning 旗標：按「停止」後立刻再按「開始」，上一個迴圈還在 setTimeout 等待中，
+// 看到 scanning 又變 true 就繼續跑 → 兩個偵測迴圈同時執行（CPU 加倍、同一條碼重複觸發）。
+let _scanGen=0;
 async function startScanner(){
+  if(scanning)return;
+  const gen=++_scanGen;
+  let stream=null;
   try{
     const constraints={video:{facingMode:{ideal:'environment'},width:{ideal:1920,min:1280},height:{ideal:1080,min:720},focusMode:'continuous',advanced:[{focusMode:'continuous'}]}};
-    let stream;
     try{stream=await navigator.mediaDevices.getUserMedia(constraints);}
     catch(e){stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}}});}
     const v=document.getElementById('preview');
     v.srcObject=stream; v.style.display='block';
     document.getElementById('cam-ph').style.display='none';
     document.getElementById('scan-ol').style.display='block';
-    await new Promise((res,rej)=>{v.onloadedmetadata=()=>v.play().then(res).catch(rej);v.onerror=rej;setTimeout(rej,7000);});
+    await new Promise((res,rej)=>{
+      const to=setTimeout(()=>rej(new Error('相機啟動逾時')),7000);
+      v.onloadedmetadata=()=>{clearTimeout(to);v.play().then(res).catch(rej);};
+      v.onerror=()=>{clearTimeout(to);rej(new Error('相機影像錯誤'));};
+    });
     try{const track=stream.getVideoTracks()[0];const caps=track.getCapabilities&&track.getCapabilities();if(caps&&caps.focusMode&&caps.focusMode.includes('continuous')){await track.applyConstraints({advanced:[{focusMode:'continuous'}]});}}catch(e){}
     document.getElementById('btn-start').disabled=true;
     document.getElementById('btn-stop').disabled=false;
     scanning=true;
-    startDecodeLoop(v);
+    startDecodeLoop(v,gen);
   }catch(e){
+    // ★ 啟動中途失敗（逾時、影像錯誤）必須釋放已取得的相機串流，否則鏡頭燈一直亮、
+    //   且之後無法再次開啟（串流仍被佔用）
+    if(stream){try{stream.getTracks().forEach(t=>t.stop());}catch(_){}}
+    const pv=document.getElementById('preview');
+    if(pv){pv.srcObject=null;pv.style.display='none';}
+    document.getElementById('cam-ph').style.display='flex';
+    document.getElementById('scan-ol').style.display='none';
     setSt('ไม่สามารถเข้าถึงกล้อง: '+(e.message||'กรุณาอนุญาตสิทธิ์กล้อง'),'err');
     showToast('กล้องไม่สามารถเริ่มได้','err');
   }
 }
 
-function startDecodeLoop(v){
-  if('BarcodeDetector' in window){useNative(v);}
-  else if(typeof ZXing!=='undefined'){useZXing(v);}
-  else{
-    let r=0;
-    const t=setInterval(()=>{r++;if(typeof ZXing!=='undefined'){clearInterval(t);useZXing(v);}else if(r>25){clearInterval(t);setSt('โหลดไลบรารีสแกนไม่สำเร็จ กรุณารีเฟรชหน้า','err');}},300);
-  }
+function startDecodeLoop(v,gen){
+  if('BarcodeDetector' in window){useNative(v,gen);return;}
+  loadZXing()
+    .then(()=>{if(scanning&&gen===_scanGen)useZXing(v,gen);})
+    .catch(()=>setSt('โหลดไลบรารีสแกนไม่สำเร็จ กรุณารีเฟรชหน้า','err'));
 }
-async function useNative(v){
+async function useNative(v,gen){
   const BC_FORMATS=['ean_13','ean_8','upc_a','upc_e','code_39','code_128','itf','codabar','data_matrix','qr_code','pdf417','aztec'];
   let det;try{det=new BarcodeDetector({formats:BC_FORMATS});}catch(e){try{det=new BarcodeDetector({formats:['ean_13','ean_8','upc_a','code_128','code_39']});}catch(e2){det=new BarcodeDetector();}}
-  const loop=async()=>{if(!scanning)return;try{if(v.readyState>=2){const bs=await det.detect(v);if(bs.length)onCode(bs[0].rawValue);}}catch(e){}if(scanning)setTimeout(loop,80);};loop();
+  const alive=()=>scanning&&gen===_scanGen;
+  const loop=async()=>{
+    if(!alive())return;
+    try{if(v.readyState>=2){const bs=await det.detect(v);if(bs.length&&alive())onCode(bs[0].rawValue);}}catch(e){}
+    if(alive())setTimeout(loop,80);
+  };
+  loop();
 }
-function useZXing(v){
-  try{codeReader=new ZXing.BrowserMultiFormatReader();codeReader.decodeFromVideoElement(v,(r)=>{if(scanning&&r)onCode(r.getText());});}
-  catch(e){useZXingCanvas(v);}
+function useZXing(v,gen){
+  try{codeReader=new ZXing.BrowserMultiFormatReader();codeReader.decodeFromVideoElement(v,(r)=>{if(scanning&&gen===_scanGen&&r)onCode(r.getText());});}
+  catch(e){useZXingCanvas(v,gen);}
 }
-function useZXingCanvas(v){
+function useZXingCanvas(v,gen){
   const c=document.createElement('canvas');const ctx=c.getContext('2d');const reader=new ZXing.BrowserMultiFormatReader();
-  const loop=async()=>{if(!scanning)return;try{if(v.readyState>=2&&v.videoWidth>0){c.width=v.videoWidth;c.height=v.videoHeight;ctx.drawImage(v,0,0);const r=await reader.decodeFromCanvas(c);if(r)onCode(r.getText());}}catch(e){}if(scanning)setTimeout(loop,250);};loop();
+  const alive=()=>scanning&&gen===_scanGen;
+  const loop=async()=>{
+    if(!alive())return;
+    try{if(v.readyState>=2&&v.videoWidth>0){c.width=v.videoWidth;c.height=v.videoHeight;ctx.drawImage(v,0,0);const r=await reader.decodeFromCanvas(c);if(r&&alive())onCode(r.getText());}}catch(e){}
+    if(alive())setTimeout(loop,250);
+  };
+  loop();
 }
 function onCode(raw){
   const code=(raw||'').trim();
@@ -1563,7 +1609,7 @@ function onCode(raw){
   addByBarcode(code);
 }
 function stopScanner(){
-  scanning=false;
+  scanning=false;_scanGen++; // 讓進行中的偵測迴圈立即失效
   const v=document.getElementById('preview');
   if(v.srcObject){v.srcObject.getTracks().forEach(t=>t.stop());v.srcObject=null;}
   v.style.display='none';
@@ -1597,20 +1643,24 @@ function addByBarcode(code){
 }
 
 function saveNewProduct(){
+  // ★ 防呆：沒有待新增的條碼（例如連點兩次「儲存」，第二次時 pendingBC 已被清空）時直接關閉，
+  //   否則 prods[null] 會建立出鍵值為 "null" 的幽靈商品
+  const bc=pendingBC;
+  if(!bc){closeModal('m-newprod');return;}
   const name=document.getElementById('np-name').value.trim();
   const price=parseFloat(document.getElementById('np-price').value);
   const category=document.getElementById('np-cat').value||'other';
   if(!name){showToast('請輸入品項名稱','err');return;}
-  if(isNaN(price)||price<0){showToast('請輸入正確價格','err');return;}
+  if(!Number.isFinite(price)||price<0){showToast('請輸入正確價格','err');return;}
+  pendingBC=null;
   const prods=getProds();
-  prods[pendingBC]={name,price,category};
+  prods[bc]={name,price,category};
   saveProds(prods);
   closeModal('m-newprod');
-  addToCart(pendingBC,name,price);
+  addToCart(bc,name,price);
   setSt('✓ บันทึกและเพิ่มแล้ว: '+name,'ok');
   playBeep();renderProdGrid();
   showToast('已新增商品：'+name,'ok');
-  pendingBC=null;
 }
 
 // ═══ 購物車 ═══
@@ -1618,6 +1668,8 @@ function saveNewProduct(){
 function toggleCredit(){
   const box=document.getElementById('chk-credit');
   isCreditSale = !!(box && box.checked);
+  // 放開焦點：避免之後掃描器按鍵（含空白字元）落在核取方塊上而切換勾選狀態
+  if(box && document.activeElement===box) box.blur();
   syncCreditUI();
   renderCart();
 }
@@ -1627,17 +1679,27 @@ function syncCreditUI(){
   if(box) box.checked=isCreditSale;
   if(wrap) wrap.classList.toggle('checked', isCreditSale);
 }
-function setQty(bc,input){
-  const val=parseInt(input.value);
-  if(isNaN(val)||val<1){const item=cart.find(i=>i.barcode===bc);if(item)input.value=item.qty;return;}
-  const item=cart.find(i=>i.barcode===bc);if(!item)return;
-  item.qty=val;
-  let sub=0, totalQty=0;
-  for(const i of cart){ sub+=i.price*i.qty; totalQty+=i.qty; }
-  document.getElementById('item-count').textContent=totalQty;
-  document.getElementById('grand-total').textContent='NT$ '+money(grandTotal(sub));
-  document.getElementById('btn-checkout').disabled=cart.length===0;
-  const bh=document.getElementById('btn-hold');if(bh)bh.disabled=cart.length===0;
+// ── 購物車草稿（sessionStorage）──
+// 目前購物車原本只存在記憶體：頁面重新整理、SW 新版接管後自動重載、瀏覽器回收分頁，
+// 結帳到一半的整車商品就消失（只有「暫存」的購物車有持久化）。每次 renderCart 一併寫入草稿，啟動時還原。
+const CART_DRAFT_KEY='pos_cart_draft';
+function _saveCartDraft(){
+  try{
+    if(cart.length)sessionStorage.setItem(CART_DRAFT_KEY,JSON.stringify({cart,isCredit:isCreditSale}));
+    else sessionStorage.removeItem(CART_DRAFT_KEY);
+  }catch(e){}
+}
+function _loadCartDraft(){
+  try{
+    const d=JSON.parse(sessionStorage.getItem(CART_DRAFT_KEY)||'null');
+    if(!d||!Array.isArray(d.cart)||!d.cart.length)return;
+    cart=d.cart
+      .filter(i=>i&&typeof i.barcode==='string')
+      .map(i=>({barcode:i.barcode,name:String(i.name??''),price:num(i.price),qty:Math.max(1,Math.floor(num(i.qty,1))),noBarcode:!!i.noBarcode}));
+    isCreditSale=!!d.isCredit;
+    syncCreditUI();
+    renderCart();
+  }catch(e){}
 }
 function changeQty(bc,d){
   const item=cart.find(i=>i.barcode===bc);if(!item)return;
@@ -1712,6 +1774,7 @@ function renderCart(){
     document.getElementById('grand-total').textContent='NT$ 0';
     document.getElementById('btn-checkout').disabled=true;
     const bh=document.getElementById('btn-hold');if(bh)bh.disabled=true;
+    _saveCartDraft();
     return;
   }
   let totalQty=0, sub=0;
@@ -1735,6 +1798,7 @@ function renderCart(){
   document.getElementById('btn-checkout').disabled=false;
   document.getElementById('grand-total').textContent='NT$ '+money(grandTotal(sub));
   const bh=document.getElementById('btn-hold');if(bh)bh.disabled=false;
+  _saveCartDraft();
 }
 
 // ═══ 無條碼商品清單（分類選擇 → 商品清單）═══
@@ -1746,7 +1810,14 @@ function openNobcList(){
   openModal('m-nobc-list');
 }
 
+// nobc-list-body 每次重繪後，內部的「回到頂部」按鈕會隨 innerHTML 一起被清掉，需重新附加
 function renderNobcListModal(){
+  _renderNobcList();
+  const nb=document.getElementById('nobc-list-body');
+  if(nb){ nb._fabAttached=false; setTimeout(()=>attachInnerScrollTop(nb),30); }
+}
+
+function _renderNobcList(){
   const body=document.getElementById('nobc-list-body');
   const stickyHd=document.getElementById('nobc-sticky-header');
   const titleEl=document.getElementById('nobc-modal-title');
@@ -1960,7 +2031,9 @@ function loadHtml2Canvas(){
     const s = document.createElement('script');
     s.src = 'https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js';
     s.onload = ()=>resolve(window.html2canvas);
-    s.onerror = ()=>reject(new Error('html2canvas 載入失敗'));
+    // ★ v1.2.18：載入失敗時重置快取的 Promise。舊版把「已拒絕」的 Promise 永久快取，
+    //   第一次網路不穩失敗後，整個執行期間所有賒帳交易都不會再嘗試載入、永遠沒有收據截圖。
+    s.onerror = ()=>{ s.remove(); _html2canvasPromise = null; reject(new Error('html2canvas 載入失敗')); };
     document.head.appendChild(s);
   });
   return _html2canvasPromise;
@@ -2014,57 +2087,80 @@ async function uploadReceiptToImgbb(dataUrl, name){
   return null;
 }
 
+// ★ v1.2.18：結帳重入防護 + 背景上傳計數（供 SW 更新延後重載判斷）
+let _checkingOut=false;
+let _pendingUploads=0;
 async function confirmCheckout(){
-  // ★ 雙音提示音 + 語音一律搶先同步觸發（不可放在 await 之後）：
-  //   下方賒帳擷取收據螢幕截圖需要 await html2canvas，若語音排在其後才呼叫，
-  //   會脫離使用者手勢（user gesture）範圍，導致 iOS 無法播放語音（同一類問題
-  //   先前已在別處修正過，見檔案內「保持在用戶手勢範圍內」相關註解）。
-  playBeep(880, 0.08);
-  setTimeout(()=>playBeep(1100, 0.12), 100);
-  speak('ขอบคุณที่ใช้บริการครับ');
+  // ★ 賒帳結帳會 await 收據截圖（html2canvas），期間 cart 尚未清空；若收銀員再點一次「確定結帳」，
+  //   舊版會產生兩筆內容相同的交易（重複計入營收）。→ 進行中直接忽略後續點擊
+  if(_checkingOut||!cart.length)return;
+  _checkingOut=true;
+  try{
+    // ★ 雙音提示音 + 語音一律搶先同步觸發（不可放在 await 之後）：
+    //   下方賒帳擷取收據螢幕截圖需要 await html2canvas，若語音排在其後才呼叫，
+    //   會脫離使用者手勢（user gesture）範圍，導致 iOS 無法播放語音。
+    playBeep(880, 0.08);
+    setTimeout(()=>playBeep(1100, 0.12), 100);
+    speak('ขอบคุณที่ใช้บริการครับ');
 
-  // 賒帳交易：搶在 closeReview() 觸發淡出動畫之前，先擷取收據截圖
-  let receiptDataUrl = null;
-  if(isCreditSale){
-    receiptDataUrl = await captureReceiptDataUrl();
-  }
-  closeReview();
-  const sub=cart.reduce((s,i)=>s+i.price*i.qty,0);
-  const fee=creditFee(sub);
-  const now=new Date();
-  const tx={
-    id:'TX'+now.getTime().toString(36).toUpperCase(),
-    date:now.toISOString(),
-    source:'pos',
-    items:JSON.parse(JSON.stringify(cart)),
-    subtotal:sub,
-    isCredit:isCreditSale,
-    creditFee:fee,
-    total:sub+fee,
-  };
-  const txList=getTx();txList.push(tx);saveTx(txList);
+    // ★ 在任何 await 之前先「快照」購物車與賒帳狀態：截圖期間掃描器仍可能把新商品掃進 cart，
+    //   舊版事後才讀 cart，會把「沒出現在收據截圖上」的商品也算進這筆交易。
+    const items=JSON.parse(JSON.stringify(cart));
+    const credit=isCreditSale;
 
-  // ── 寫入交易紀錄 ──
-  cart=[];
-  isCreditSale=false;syncCreditUI(); // 結帳完成，賒帳狀態重設，供下一位客人使用
-  renderCart();
-  // ★ Fix: 只在相機模式才停止掃描器；HW 模式僅重設狀態文字，不改變掃描器狀態
-  if(scanMode === 'cam') stopScanner();
-  else setSt('รอสแกน... / 等待掃描');
-  showToast('ชำระเงินเรียบร้อย! / 結帳完成 ✓','ok');
+    // 賒帳交易：搶在 closeReview() 觸發淡出動畫之前，先擷取收據截圖
+    let receiptDataUrl = null;
+    if(credit){
+      receiptDataUrl = await captureReceiptDataUrl();
+    }
+    closeReview();
+    const sub=sumItems(items);
+    const fee=feeFor(sub,credit);
+    const now=new Date();
+    const tx={
+      id:'TX'+now.getTime().toString(36).toUpperCase(),
+      date:now.toISOString(),
+      source:'pos',
+      items,
+      subtotal:sub,
+      isCredit:credit,
+      creditFee:fee,
+      total:sub+fee,
+    };
+    const txList=getTx();txList.push(tx);
+    // ★ 儲存失敗（儲存空間已滿等）時保留購物車、不重設狀態，讓收銀員知道這筆沒存到
+    if(!saveTx(txList))return;
 
-  // 賒帳收據：背景上傳至 ImgBB（不 await，不阻擋結帳流程），
-  // 成功後回填 receiptUrl，供「交易明細」彈跳視窗查閱；失敗則提示收銀員自行處理。
-  if(receiptDataUrl){
-    uploadReceiptToImgbb(receiptDataUrl, tx.id).then(url=>{
-      if(url){
-        const latest = getTx();
-        const idx = latest.findIndex(t=>t.id===tx.id);
-        if(idx>-1){ latest[idx].receiptUrl = url; saveTx(latest); }
-      } else {
-        showToast('อัปโหลดใบเสร็จไม่สำเร็จ / 收據上傳失敗','err');
-      }
-    });
+    // ── 清除「已結帳」的品項（只扣除快照內的數量，截圖期間新掃入的商品予以保留）──
+    for(const s of items){
+      const i=cart.findIndex(c=>c.barcode===s.barcode);
+      if(i<0)continue;
+      cart[i].qty-=s.qty;
+      if(cart[i].qty<=0)cart.splice(i,1);
+    }
+    isCreditSale=false;syncCreditUI(); // 結帳完成，賒帳狀態重設，供下一位客人使用
+    renderCart();
+    // ★ Fix: 只在相機模式才停止掃描器；HW 模式僅重設狀態文字，不改變掃描器狀態
+    if(scanMode === 'cam') stopScanner();
+    else setSt('รอสแกน... / 等待掃描');
+    showToast('ชำระเงินเรียบร้อย! / 結帳完成 ✓','ok');
+
+    // 賒帳收據：背景上傳至 ImgBB（不 await，不阻擋結帳流程），
+    // 成功後回填 receiptUrl，供「交易明細」彈跳視窗查閱；失敗則提示收銀員自行處理。
+    if(receiptDataUrl){
+      _pendingUploads++;
+      uploadReceiptToImgbb(receiptDataUrl, tx.id).then(url=>{
+        if(url){
+          const latest = getTx();
+          const idx = latest.findIndex(t=>t.id===tx.id);
+          if(idx>-1){ latest[idx].receiptUrl = url; saveTx(latest); }
+        } else {
+          showToast('อัปโหลดใบเสร็จไม่สำเร็จ / 收據上傳失敗','err');
+        }
+      }).finally(()=>{ _pendingUploads--; });
+    }
+  }finally{
+    _checkingOut=false;
   }
 }
 
@@ -2104,13 +2200,16 @@ function applyEditMode(){
   renderRecentTx();
 }
 
-// 初始化：預設 OFF，隱藏商品管理頁籤與編輯按鈕；並還原上次的暫存購物車
-document.addEventListener('DOMContentLoaded', function(){
+// 初始化：預設 OFF，隱藏商品管理頁籤與編輯按鈕；並還原暫存購物車與目前購物車草稿
+// ★ v1.2.18：原本 DOMContentLoaded 監聽 + readyState 快速路徑各寫一份（兩處清單需同步維護）。
+//   合併為單一 _initApp()；heldCarts 的 let 宣告也移到「全域狀態」區，避免快速路徑觸發時踩到暫時性死區（TDZ）。
+function _initApp(){
   applyEditMode();
   _loadHeldCarts();
-});
-// 若 DOMContentLoaded 已觸發，立即執行
-if(document.readyState !== 'loading'){ applyEditMode(); _loadHeldCarts(); }
+  _loadCartDraft();
+}
+if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',_initApp);
+else _initApp();
 
 // ═══ 新條碼開關 ═══（由 _editMode 統一控制，allowNewBc 保留供相容）
 
@@ -2119,6 +2218,41 @@ if(document.readyState !== 'loading'){ applyEditMode(); _loadHeldCarts(); }
 let prodSelectedCat = null; // null=分類首頁, 'frozen'/...'__all__'=商品列表
 let prodSearchQuery = '';   // 搜尋商品：條碼「後五碼」，非空時優先於分類篩選，跨全部分類搜尋
 
+// ── 商品卡片（條碼 / 無條碼 / 搜尋結果共用）──
+// 重構：renderProdGrid 原本把幾乎相同的卡片 HTML 複製了三份（約 45 行），修改樣式或按鈕時容易漏改其中一份。
+function _oosBtn(isOos,onclick){
+  return `<button class="btn btn-ghost" style="font-size:10px;padding:4px 7px;font-family:var(--zh);${isOos?'border-color:var(--green);color:var(--green)':'border-color:var(--red);color:var(--red)'}" onclick="${onclick}">${isOos?'✓補貨':'缺貨'}</button>`;
+}
+function prodCardHtml({bc,p,idx,pos,len,nobc=false,showOrder=false}){
+  const isOos=p.outOfStock===true;
+  const wrapStyle=nobc
+    ? 'border-color:#e9d5ff'+(isOos?';opacity:.6;background:var(--surface2)':'')
+    : (isOos?'opacity:.6;background:var(--surface2)':'');
+  const label=nobc
+    ? '<div class="prod-bc" style="color:var(--purple)">無條碼</div>'
+    : `<div class="prod-bc">${h(bc)}</div>`;
+  const key=nobc?String(idx):jsArg(bc);
+  const editStyle='font-size:10px;padding:4px 7px;font-family:var(--zh)'+(nobc?';border-color:var(--purple);color:var(--purple)':'');
+  const mv=nobc?'moveNobcProd':'moveBarcodeProduct';
+  const order=showOrder?`<div class="prod-order">
+        <button class="prod-order-btn" title="上移" onclick="${mv}(${key},-1)" ${pos===0?'disabled':''}>↑</button>
+        <button class="prod-order-btn" title="下移" onclick="${mv}(${key},1)" ${pos===len-1?'disabled':''}>↓</button>
+      </div>`:'';
+  return `<div class="prod-card"${wrapStyle?` style="${wrapStyle}"`:''}>
+    <div class="prod-card-top">
+      ${label}
+      ${isOos?`<span style="font-size:9px;background:var(--red);color:#fff;border-radius:4px;padding:1px 5px;font-weight:700">缺貨</span>`:''}
+    </div>
+    <div class="prod-name">${h(p.name)}</div>
+    <div class="prod-price">NT$ ${money(p.price)}</div>
+    <div class="prod-acts">
+      <button class="btn btn-ghost" style="${editStyle}" onclick="${nobc?`editNobcProd(${idx})`:`openEditProd(${key})`}">✏</button>
+      <button class="btn btn-danger" style="font-size:10px;padding:4px 7px" onclick="${nobc?`delNobcProd(${idx})`:`delProduct(${key})`}">🗑</button>
+      ${_oosBtn(isOos,nobc?`toggleNobcOos(${idx})`:`toggleBcOos(${key})`)}
+      ${order}
+    </div>
+  </div>`;
+}
 function renderProdGrid(){
   const prods = getProds();
   const nobcProds = getNobcProds();
@@ -2143,21 +2277,7 @@ function renderProdGrid(){
       .map(bc => ({bc, p:prods[bc]}));
 
     const cards = matched.length
-      ? matched.map(({bc,p})=>{
-          const isOos = p.outOfStock === true;
-          return `<div class="prod-card"${isOos?' style="opacity:.6;background:var(--surface2)"':''}>
-            <div class="prod-card-top">
-              <div class="prod-bc">${h(bc)}</div>
-              ${isOos?`<span style="font-size:9px;background:var(--red);color:#fff;border-radius:4px;padding:1px 5px;font-weight:700">缺貨</span>`:''}
-            </div>
-            <div class="prod-name">${h(p.name)}</div>
-            <div class="prod-price">NT$ ${money(p.price)}</div>
-            <div class="prod-acts">
-              <button class="btn btn-ghost" style="font-size:10px;padding:4px 7px;font-family:var(--zh)" onclick="openEditProd(${jsArg(bc)})">✏</button>
-              <button class="btn btn-danger" style="font-size:10px;padding:4px 7px" onclick="delProduct(${jsArg(bc)})">🗑</button>
-              <button class="btn btn-ghost" style="font-size:10px;padding:4px 7px;font-family:var(--zh);${isOos?'border-color:var(--green);color:var(--green)':'border-color:var(--red);color:var(--red)'}" onclick="toggleBcOos(${jsArg(bc)})">${isOos?'✓補貨':'缺貨'}</button>
-            </div>
-          </div>`;}).join('')
+      ? matched.map(({bc,p})=>prodCardHtml({bc,p})).join('')
       : `<div class="empty-st" style="padding:28px 16px"><div class="ei" style="font-size:24px">🔍</div><div class="zh">找不到條碼後五碼包含「${h(q)}」的商品</div></div>`;
 
     mainArea.innerHTML = `<div class="prod-search-result-hd">🔍 <span>搜尋結果</span><span style="font-family:var(--mono);font-size:11px;color:var(--muted);font-weight:400">條碼後五碼「${h(q)}」共 ${matched.length} 筆</span></div>
@@ -2236,48 +2356,12 @@ function renderProdGrid(){
 
     // 無條碼商品卡片
     const nobcCards = filteredNobc.length
-      ? filteredNobc.map((p,pos)=>{
-          const isOos = p.outOfStock === true;
-          return `<div class="prod-card" style="border-color:#e9d5ff${isOos?';opacity:.6;background:var(--surface2)':''}">
-            <div class="prod-card-top">
-              <div class="prod-bc" style="color:var(--purple)">無條碼</div>
-              ${isOos?`<span style="font-size:9px;background:var(--red);color:#fff;border-radius:4px;padding:1px 5px;font-weight:700">缺貨</span>`:''}
-            </div>
-            <div class="prod-name">${h(p.name)}</div>
-            <div class="prod-price">NT$ ${money(p.price)}</div>
-            <div class="prod-acts">
-              <button class="btn btn-ghost" style="font-size:10px;padding:4px 7px;font-family:var(--zh);border-color:var(--purple);color:var(--purple)" onclick="editNobcProd(${p._idx})">✏</button>
-              <button class="btn btn-danger" style="font-size:10px;padding:4px 7px" onclick="delNobcProd(${p._idx})">🗑</button>
-              <button class="btn btn-ghost" style="font-size:10px;padding:4px 7px;font-family:var(--zh);${isOos?'border-color:var(--green);color:var(--green)':'border-color:var(--red);color:var(--red)'}" onclick="toggleNobcOos(${p._idx})">${isOos?'✓補貨':'缺貨'}</button>
-              <div class="prod-order">
-                <button class="prod-order-btn" title="上移" onclick="moveNobcProd(${p._idx},-1)" ${pos===0?'disabled':''}>↑</button>
-                <button class="prod-order-btn" title="下移" onclick="moveNobcProd(${p._idx},1)" ${pos===filteredNobc.length-1?'disabled':''}>↓</button>
-              </div>
-            </div>
-          </div>`;}).join('')
+      ? filteredNobc.map((p,pos)=>prodCardHtml({p,idx:p._idx,pos,len:filteredNobc.length,nobc:true,showOrder:true})).join('')
       : `<div class="empty-st" style="padding:28px 16px"><div class="ei" style="font-size:24px">🏷</div><div class="zh">此分類無無條碼商品</div></div>`;
 
     // 條碼商品卡片
     const bcCards = filteredBc.length
-      ? filteredBc.map(({bc,p},pos)=>{
-          const isOos = p.outOfStock === true;
-          return `<div class="prod-card"${isOos?' style="opacity:.6;background:var(--surface2)"':''}>
-            <div class="prod-card-top">
-              <div class="prod-bc">${h(bc)}</div>
-              ${isOos?`<span style="font-size:9px;background:var(--red);color:#fff;border-radius:4px;padding:1px 5px;font-weight:700">缺貨</span>`:''}
-            </div>
-            <div class="prod-name">${h(p.name)}</div>
-            <div class="prod-price">NT$ ${money(p.price)}</div>
-            <div class="prod-acts">
-              <button class="btn btn-ghost" style="font-size:10px;padding:4px 7px;font-family:var(--zh)" onclick="openEditProd(${jsArg(bc)})">✏</button>
-              <button class="btn btn-danger" style="font-size:10px;padding:4px 7px" onclick="delProduct(${jsArg(bc)})">🗑</button>
-              <button class="btn btn-ghost" style="font-size:10px;padding:4px 7px;font-family:var(--zh);${isOos?'border-color:var(--green);color:var(--green)':'border-color:var(--red);color:var(--red)'}" onclick="toggleBcOos(${jsArg(bc)})">${isOos?'✓補貨':'缺貨'}</button>
-              <div class="prod-order">
-                <button class="prod-order-btn" title="上移" onclick="moveBarcodeProduct(${jsArg(bc)},-1)" ${pos===0?'disabled':''}>↑</button>
-                <button class="prod-order-btn" title="下移" onclick="moveBarcodeProduct(${jsArg(bc)},1)" ${pos===filteredBc.length-1?'disabled':''}>↓</button>
-              </div>
-            </div>
-          </div>`;}).join('')
+      ? filteredBc.map(({bc,p},pos)=>prodCardHtml({bc,p,pos,len:filteredBc.length,showOrder:true})).join('')
       : `<div class="empty-st" style="padding:28px 16px"><div class="ei" style="font-size:24px">📦</div><div class="zh">此分類無條碼商品</div></div>`;
 
     mainArea.innerHTML = `<div class="prod-two-col">
@@ -2328,7 +2412,9 @@ function saveAddProduct(){
   if(!isValidBarcode(bc)){showToast('條碼格式不正確（至少 3 碼，英數字）','err');return;}
   if(!name){showToast('請輸入品項名稱','err');return;}
   if(isNaN(price)||price<0){showToast('請輸入正確價格','err');return;}
-  const prods=getProds();prods[bc]={name,price,category};saveProds(prods);
+  const prods=getProds();
+  if(prods[bc]&&!confirm('此條碼已存在（'+prods[bc].name+'），要覆蓋嗎？'))return;
+  prods[bc]={name,price,category};saveProds(prods);
   closeModal('m-addprod');renderProdGrid();
   showToast('已新增：'+name,'ok');
 }
@@ -2344,8 +2430,11 @@ function saveEditProduct(){
   const name=document.getElementById('ep-name').value.trim();
   const price=parseFloat(document.getElementById('ep-price').value);
   const category=document.getElementById('ep-cat').value||'other';
-  if(!name||isNaN(price)||price<0){showToast('請填寫完整資料','err');return;}
-  const prods=getProds();prods[editingBC]={...prods[editingBC],name,price,category};saveProds(prods);
+  const bc=editingBC;
+  // ★ 防呆：沒有正在編輯的條碼（或該商品已被刪除）時不可寫入，避免建立 "null" 幽靈商品
+  if(!bc||!getProds()[bc]){closeModal('m-editprod');editingBC=null;return;}
+  if(!name||!Number.isFinite(price)||price<0){showToast('請填寫完整資料','err');return;}
+  const prods=getProds();prods[bc]={...prods[bc],name,price,category};saveProds(prods);
   closeModal('m-editprod');renderProdGrid();
   showToast('已更新：'+name,'ok');editingBC=null;
 }
@@ -2371,11 +2460,13 @@ function moveBarcodeProduct(bc,dir){
   renderProdGrid();
   showToast('已調整商品順序','ok');
 }
+// CSV 公式注入防護：以 = + - @ 開頭的「文字」欄位（品名、條碼）在 Excel 會被當公式執行，前面補單引號
+function csvText(v){const s=String(v??'');return /^[=+\-@\t\r]/.test(s)?"'"+s:s;}
 function exportProducts(){
   const prods=getProds();const nobcProds=getNobcProds();
   const rows=[['類型/Type','條碼/Barcode','品項名稱/Name','單價/Price（NT$）','分類ID/CategoryID','分類/Category']];
-  Object.entries(prods).forEach(([bc,p])=>rows.push(['barcode',bc,p.name,p.price,p.category||'other',getCatLabel(p.category||'other')]));
-  nobcProds.forEach(p=>rows.push(['nobarcode','',p.name,p.price,p.category||'other',getCatLabel(p.category||'other')]));
+  Object.entries(prods).forEach(([bc,p])=>rows.push(['barcode',bc,csvText(p.name),p.price,p.category||'other',getCatLabel(p.category||'other')]));
+  nobcProds.forEach(p=>rows.push(['nobarcode','',csvText(p.name),p.price,p.category||'other',getCatLabel(p.category||'other')]));
   const csv=rows.map(r=>r.map(v=>`"${String(v).replace(/"/g,'""')}"`).join(',')).join('\r\n');
   downloadFile('\uFEFF'+csv,'products_all_'+dateStamp()+'.csv','text/csv;charset=utf-8');
   showToast('已匯出全部商品 CSV','ok');
@@ -2390,8 +2481,9 @@ function importProducts(e){
       if(lines.length<2)throw 0;
       const prods=getProds();const nobcList=getNobcProds();
       const existNobcNames=new Set(nobcList.map(p=>p.name));
-      let bcCount=0,nobcCount=0;
+      let bcCount=0,nobcCount=0,skipped=0;
       const catIds=new Set(CATEGORIES.map(c=>c.id));
+      const validPrice=p=>Number.isFinite(p)&&p>=0;
       lines.slice(1).forEach(line=>{
         const cols=parseCsvRow(line);if(cols.length<3)return;
         const type=cols[0].trim().toLowerCase();
@@ -2399,17 +2491,22 @@ function importProducts(e){
         const category=catIds.has(rawCat)?rawCat:'other';
         if(type==='nobarcode'||type==='無條碼'){
           const name=cols[2].trim(),price=parseFloat(cols[3]);
-          if(name&&!isNaN(price)&&!existNobcNames.has(name)){nobcList.push({id:'NB'+Date.now()+nobcCount,name,price,category});existNobcNames.add(name);nobcCount++;}
+          if(!name||!validPrice(price)){skipped++;return;}
+          if(!existNobcNames.has(name)){nobcList.push({id:'NB'+Date.now()+nobcCount,name,price,category});existNobcNames.add(name);nobcCount++;}
         }else{
           let bc,name,price;
           if(type==='barcode'||type==='條碼'){bc=cols[1].trim();name=cols[2].trim();price=parseFloat(cols[3]);}
           else{bc=cols[0].trim();name=cols[1].trim();price=parseFloat(cols[2]);}
-          if(bc&&name&&!isNaN(price)){prods[bc]={name,price,category};bcCount++;}
+          // ★ 與手動新增一致地驗證條碼：含 . / $ # [ ] 的鍵值會讓整包 pos/products 的 Firebase 寫入失敗；
+          //   負價格也不可匯入（手動新增已擋，匯入原本沒擋）
+          if(!isValidBarcode(bc)||!name||!validPrice(price)){skipped++;return;}
+          prods[bc]={...(prods[bc]||{}),name,price,category}; // 保留既有的 outOfStock 等屬性
+          bcCount++;
         }
       });
       saveProds(prods);saveNobcProds(nobcList);
       renderProdGrid();
-      showToast('已匯入 '+bcCount+' 筆條碼 + '+nobcCount+' 筆無條碼商品','ok');
+      showToast('已匯入 '+bcCount+' 筆條碼 + '+nobcCount+' 筆無條碼商品'+(skipped?'（略過 '+skipped+' 筆無效資料）':''),skipped?'':'ok');
     }catch{showToast('檔案格式錯誤','err');}
     e.target.value='';
   };
@@ -2420,7 +2517,10 @@ function clearAllProducts(){
   if(total===0){showToast('目前沒有任何商品資料','err');return;}
   if(!confirm('⚠ 警告：即將清空所有商品資料！\n\n・條碼商品：'+bcCount+' 種\n・無條碼商品：'+nbCount+' 種\n\n此操作無法復原，建議先匯出備份。\n\n確定要繼續嗎？'))return;
   if(!confirm('再次確認：確定要刪除全部 '+total+' 種商品嗎？'))return;
-  localStorage.removeItem('pos_products');localStorage.removeItem('pos_nobc_products');
+  // ★ 不可用 removeItem：getProds() 發現 key 不存在會重新寫入 10 筆示範商品，
+  //   導致「清空」後商品又自己長回來（並被同步回雲端）。改寫入空容器。
+  lsSet('pos_products','{}');lsSet('pos_nobc_products','[]');lsSet(PROD_ORDER_KEY,'[]');
+  _scheduleSave();
   // ★ Fix: 同步清空 Firebase，防止重新載入或其他裝置將資料還原
   if(window._fbSet){
     Promise.all([
@@ -2460,26 +2560,28 @@ function renderRecentTx(){
   const ydayStart=new Date(todayStart); ydayStart.setDate(todayStart.getDate()-1);
   const ydayEnd=new Date(todayEnd); ydayEnd.setDate(todayEnd.getDate()-1);
   // 計算各期間收入
+  // ★ v1.2.18：金額一律經 num() 轉為數字。tx.total 若是字串（匯入檔／線上訂單資料），
+  //   舊版 incWeek+=tx.total 會變成字串串接（"0"+"100"="0100"），統計卡片金額整個錯掉
   let incToday=0,incYday=0,incWeek=0;
   txList.forEach(tx=>{
     const d=new Date(tx.date);
-    if(d>=weekMon&&d<=weekSun) incWeek+=tx.total;
-    if(d>=todayStart&&d<=todayEnd) incToday+=tx.total;
-    if(d>=ydayStart&&d<=ydayEnd) incYday+=tx.total;
+    const t=num(tx.total);
+    if(d>=weekMon&&d<=weekSun) incWeek+=t;
+    if(d>=todayStart&&d<=todayEnd) incToday+=t;
+    if(d>=ydayStart&&d<=ydayEnd) incYday+=t;
   });
   // 更新統計卡片
   const elT=document.getElementById('stat-income-today');
   const elY=document.getElementById('stat-income-yesterday');
   const elW=document.getElementById('stat-income-week');
-  // ★ Fix v1.2.12: 改用 money()（=num()+toLocaleString('en-US')），避免裝置語系
-  //   不同導致千分位符號不一致，並防止資料異常時顯示 NT$ NaN
   if(elT) elT.textContent='NT$ '+money(incToday);
   if(elY) elY.textContent='NT$ '+money(incYday);
   if(elW) elW.textContent='NT$ '+money(incWeek);
   // 更新表頭欄位
+  const cols=_editMode?'140px 1fr 110px 36px':'140px 1fr 110px';
   const thead=document.getElementById('recent-tx-head');
   const theadDel=document.getElementById('recent-tx-head-del');
-  if(thead) thead.style.gridTemplateColumns=_editMode?'140px 1fr 110px 36px':'140px 1fr 110px';
+  if(thead) thead.style.gridTemplateColumns=cols;
   if(theadDel) theadDel.style.display=_editMode?'':'none';
   const recent=txList
     .filter(tx=>{const d=new Date(tx.date);return d>=weekMon&&d<=weekSun;})
@@ -2490,27 +2592,28 @@ function renderRecentTx(){
     body.innerHTML='<div class="empty-st"><div class="ei">📋</div><div>ยังไม่มีรายการ</div><div class="zh">本週尚無銷售資料</div></div>';
     return;
   }
+  // 手機（≤640px，對應 @media(max-width:640px)）只列前兩項＋「…」，平板/電腦列出全部品項
+  const isMobileWidth=window.innerWidth<=640;
   body.innerHTML=recent.map(tx=>{
     const d=new Date(tx.date);
     const dateStr=d.toLocaleString('zh-TW',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'});
-    // ★ Fix v1.2.17: 品項摘要原不分裝置一律只取前兩項＋「…」截斷；平板/電腦
-    //   螢幕該欄（grid 1fr）通常仍有餘裕完整顯示，僅手機寬度才需要精簡。
-    //   isMobileWidth 對應既有 @media(max-width:640px) 手機斷點：
-    //   ≤640px 維持「前兩項＋…」，>640px（平板/電腦）改列出全部品項。
-    const isMobileWidth=window.innerWidth<=640;
-    const summaryItems=isMobileWidth?tx.items.slice(0,2):tx.items;
-    const summary=summaryItems.map(i=>`${h(i.name)}×${i.qty}`).join('、')+(isMobileWidth&&tx.items.length>2?'…':'');
-    const safeId=tx.id.replace(/'/g,"\\'");
-    const cols=_editMode?'140px 1fr 110px 36px':'140px 1fr 110px';
+    // ★ v1.2.18 安全性：線上訂單（Firebase，顧客可寫入）經「計入報表」後會變成交易紀錄，
+    //   其 id / items 皆非本機產生。舊版 (1) qty 未轉義直接進 innerHTML；(2) tx.id 只轉義單引號卻放進
+    //   雙引號包住的 onclick 屬性，含 " 的 id 可跳出屬性注入腳本；(3) tx.items 缺漏時整個列表崩潰。
+    //   → items 一律 safeArray()，qty 一律 num()，id 一律 jsArg()（JSON + HTML 轉義）
+    const items=safeArray(tx.items);
+    const summaryItems=isMobileWidth?items.slice(0,2):items;
+    const summary=summaryItems.map(i=>`${h(i?.name||'')}×${num(i?.qty,1)}`).join('、')+(isMobileWidth&&items.length>2?'…':'');
+    const idArg=jsArg(tx.id);
     // 賒帳交易：底色改為蒂芬妮藍（含 hover 狀態），一般交易維持原本 aglow/透明
     const baseBg=tx.isCredit?'var(--tiffany-bg)':'';
     const hoverBg=tx.isCredit?'var(--tiffany-bg2)':'var(--aglow)';
-    return `<div style="display:grid;grid-template-columns:${cols};padding:11px 16px;border-bottom:1px solid var(--border);align-items:center;transition:background .12s;cursor:pointer;background:${baseBg};" onclick="openTxDetail('${safeId}')" onmouseover="this.style.background='${hoverBg}'" onmouseout="this.style.background='${baseBg}'">
+    return `<div style="display:grid;grid-template-columns:${cols};padding:11px 16px;border-bottom:1px solid var(--border);align-items:center;transition:background .12s;cursor:pointer;background:${baseBg};" onclick="openTxDetail(${idArg})" onmouseover="this.style.background='${hoverBg}'" onmouseout="this.style.background='${baseBg}'">
       <div style="font-family:var(--mono);font-size:11px;color:var(--muted)">${dateStr}</div>
       <div style="font-family:var(--zh);font-size:12px;color:var(--text)">${summary}${tx.isCredit?'<span style="margin-left:5px;padding:1px 5px;border-radius:4px;background:var(--tiffany);color:#fff;font-size:9.5px;font-weight:700;vertical-align:1px">賒</span>':''}</div>
       <div style="font-family:var(--mono);font-size:12px;font-weight:700;color:var(--gold);text-align:right">NT$ ${money(tx.total)}</div>
       ${_editMode?`<div style="display:flex;align-items:center;justify-content:center" onclick="event.stopPropagation()">
-        <button onclick="confirmDeleteTx('${safeId}')" style="width:24px;height:24px;border-radius:6px;border:1.5px solid var(--border2);background:transparent;color:var(--muted2);cursor:pointer;font-size:13px;line-height:1;display:flex;align-items:center;justify-content:center;transition:all .12s" onmouseover="this.style.borderColor='var(--red)';this.style.color='var(--red)';this.style.background='#fef2f2'" onmouseout="this.style.borderColor='var(--border2)';this.style.color='var(--muted2)';this.style.background='transparent'" title="刪除此筆交易">✕</button>
+        <button onclick="confirmDeleteTx(${idArg})" style="width:24px;height:24px;border-radius:6px;border:1.5px solid var(--border2);background:transparent;color:var(--muted2);cursor:pointer;font-size:13px;line-height:1;display:flex;align-items:center;justify-content:center;transition:all .12s" onmouseover="this.style.borderColor='var(--red)';this.style.color='var(--red)';this.style.background='#fef2f2'" onmouseout="this.style.borderColor='var(--border2)';this.style.color='var(--muted2)';this.style.background='transparent'" title="刪除此筆交易">✕</button>
       </div>`:''}
     </div>`;
   }).join('');
@@ -2566,22 +2669,23 @@ function openTxDetail(txId){
   if(meta) meta.textContent='#'+tx.id+'  ·  '+dateStr;
   const itemsEl=document.getElementById('txd-items');
   if(itemsEl){
-    if(!tx.items||!tx.items.length){
+    const txItems=safeArray(tx.items).filter(Boolean);
+    if(!txItems.length){
       itemsEl.innerHTML='<div style="padding:18px 22px;color:var(--muted);font-family:var(--zh);font-size:13px">無商品資料</div>';
     } else {
       // table header
       let html='<div style="display:grid;grid-template-columns:1fr 56px 90px;padding:7px 22px;background:var(--surface2);font-size:10px;font-weight:700;letter-spacing:1px;color:var(--muted);border-bottom:1px solid var(--border);font-family:var(--zh)">'
         +'<div>商品 / สินค้า</div><div style="text-align:center">數量 / จำนวน</div><div style="text-align:right">小計 / รวม</div></div>';
-      tx.items.forEach((item,i)=>{
-        const sub=((item.price||0)*(item.qty||1));
+      txItems.forEach((item,i)=>{
+        const sub=num(item.price)*num(item.qty,1);
         // 若此筆為賒帳交易，商品清單最下面還會再接一行「賒帳10%」，故最後一項商品仍需保留下框線
-        const isLast=i===tx.items.length-1 && !tx.isCredit;
+        const isLast=i===txItems.length-1 && !tx.isCredit;
         html+=`<div style="display:grid;grid-template-columns:1fr 56px 90px;padding:10px 22px;${isLast?'':'border-bottom:1px solid var(--border);'}align-items:center">`
           +`<div>`
           +`<div style="font-weight:600;font-family:var(--zh);color:var(--text);font-size:13px">${h(item.name||'')}</div>`
           +(item.barcode?`<div style="font-family:var(--mono);font-size:9px;color:var(--muted2);margin-top:2px">${h(item.barcode)}</div>`:'')
           +`</div>`
-          +`<div style="text-align:center;font-family:var(--mono);font-weight:700;color:var(--text);font-size:14px">${item.qty||1}</div>`
+          +`<div style="text-align:center;font-family:var(--mono);font-weight:700;color:var(--text);font-size:14px">${num(item.qty,1)}</div>`
           +`<div style="text-align:right;font-family:var(--mono);font-weight:700;color:var(--gold);font-size:13px">NT$ ${money(sub)}</div>`
           +'</div>';
       });
@@ -2612,61 +2716,6 @@ function openTxDetail(txId){
 }
 
 
-function renderMonthly(){
-  const el=document.getElementById('monthly-list');if(!el)return;
-  const txList=getTx();const grouped={};
-  txList.forEach(tx=>{const k=fm(new Date(tx.date));if(!grouped[k])grouped[k]={total:0,count:0};grouped[k].total+=tx.total;grouped[k].count++;});
-  const keys=Object.keys(grouped).sort().reverse();
-  if(!keys.length){el.innerHTML=`<div class="empty-st"><div class="ei">📋</div><div class="zh">尚無銷售資料</div></div>`;return;}
-  el.innerHTML=keys.map(k=>`<div class="r-row" onclick="showDrilldown('${k}','monthly')"><div class="rdate">${k}</div><div class="ramt">NT$ ${money(grouped[k].total)}</div><div class="rcnt">${grouped[k].count} 筆</div><div class="rarrow">›</div></div>`).join('');
-}
-function renderWeekly(){
-  const el=document.getElementById('weekly-list');if(!el)return;
-  const txList=getTx();const grouped={};
-  txList.forEach(tx=>{
-    const k=fweek(new Date(tx.date));
-    if(!grouped[k])grouped[k]={total:0,count:0,label:fweekLabel(new Date(tx.date))};
-    grouped[k].total+=tx.total;grouped[k].count++;
-  });
-  const keys=Object.keys(grouped).sort().reverse();
-  if(!keys.length){el.innerHTML=`<div class="empty-st"><div class="ei">📋</div><div class="zh">尚無銷售資料</div></div>`;return;}
-  el.innerHTML=keys.map(k=>`<div class="r-row" onclick="showDrilldown('${k}','weekly')">
-    <div class="rdate" style="width:auto;min-width:80px;font-size:11px">${grouped[k].label}</div>
-    <div class="ramt">NT$ ${money(grouped[k].total)}</div>
-    <div class="rcnt">${grouped[k].count} 筆</div>
-    <div class="rarrow">›</div>
-  </div>`).join('');
-}
-function renderDaily(){
-  const el=document.getElementById('daily-list');if(!el)return;
-  const txList=getTx();const grouped={};
-  txList.forEach(tx=>{const k=fd(new Date(tx.date));if(!grouped[k])grouped[k]={total:0,count:0};grouped[k].total+=tx.total;grouped[k].count++;});
-  const keys=Object.keys(grouped).sort().reverse();
-  if(!keys.length){el.innerHTML=`<div class="empty-st"><div class="ei">📋</div><div class="zh">尚無銷售資料</div></div>`;return;}
-  el.innerHTML=keys.map(k=>`<div class="r-row" onclick="showDrilldown('${k}','daily')"><div class="rdate">${k}</div><div class="ramt">NT$ ${money(grouped[k].total)}</div><div class="rcnt">${grouped[k].count} 筆</div><div class="rarrow">›</div></div>`).join('');
-}
-function showDrilldown(key,mode){
-  const txList=getTx();
-  const filtered=txList.filter(tx=>{
-    const d=new Date(tx.date);
-    if(mode==='daily')  return fd(d)===key;
-    if(mode==='monthly')return fm(d)===key;
-    if(mode==='weekly') return fweek(d)===key;
-    return false;
-  });
-  // ★ Fix v1.2.12: 改用 Object.create(null)，避免商品名稱恰為 '__proto__' 等
-  //   保留字時汙染 Object.prototype（一般 {} 的 [name] 存取會落到原型鏈上）
-  const itemMap=Object.create(null);
-  filtered.forEach(tx=>{safeArray(tx.items).forEach(item=>{const nm=item?.name||'';if(!itemMap[nm])itemMap[nm]={qty:0,total:0};itemMap[nm].qty+=num(item?.qty);itemMap[nm].total+=num(item?.price)*num(item?.qty);});});
-  const items=Object.entries(itemMap).sort((a,b)=>b[1].total-a[1].total);
-  const grand=items.reduce((s,[,v])=>s+v.total,0);
-  const modeLabel={daily:'每日',monthly:'每月',weekly:'每週'};
-  document.getElementById('drill-title').textContent=(modeLabel[mode]||mode)+'銷售明細';
-  document.getElementById('drill-sub').textContent=key.replace('~',' ~ ')+'　共 '+filtered.length+' 筆交易';
-  document.getElementById('drill-body').innerHTML=items.map(([name,v])=>`<tr><td>${h(name)}</td><td class="num">${v.qty} 件</td><td class="num" style="color:var(--gold);font-weight:700">NT$ ${money(v.total)}</td></tr>`).join('');
-  document.getElementById('drill-total-amt').textContent='NT$ '+money(grand);
-  openModal('m-drill');
-}
 function exportCSV(){
   const txList=getTx();if(!txList.length){showToast('無資料可匯出','err');return;}
   const rows=[['交易編號','日期時間','品項摘要','合計']];
@@ -2722,7 +2771,14 @@ function openModal(id){
   if(id==='m-addnobc')buildCatOptions('addnobc-cat','other');
   // ★ Fix: 開啟 Firebase 設定視窗時載入已儲存的設定值（之前從未呼叫導致欄位永遠空白）
   if(id==='m-firebase')loadFbConfigToModal();
-  document.getElementById(id).classList.add('open');
+  const overlay=document.getElementById(id);
+  overlay.classList.add('open');
+  // ★ v1.2.18 重構：原本在檔案後段用 `const _origOpenModal=openModal; window.openModal=function…`
+  //   事後包裝這個函式（讀程式碼時看不出 openModal 其實有兩層）；直接併回本體。
+  const mbox=overlay.querySelector('.mbox');
+  if(mbox) setTimeout(()=>attachInnerScrollTop(mbox),50);
+  const nb=overlay.querySelector('#nobc-list-body');
+  if(nb) setTimeout(()=>attachInnerScrollTop(nb),50);
 }
 function closeModal(id){document.getElementById(id).classList.remove('open');}
 document.querySelectorAll('.overlay').forEach(ol=>{
@@ -2771,50 +2827,10 @@ function playBeep(freq=960, dur=0.12){
     o.start(t); o.stop(t+dur);
   }catch(e){}
 }
-function fd(d){return`${d.getFullYear()}/${String(d.getMonth()+1).padStart(2,'0')}/${String(d.getDate()).padStart(2,'0')}`;}
-function fm(d){return`${d.getFullYear()}/${String(d.getMonth()+1).padStart(2,'0')}`;}
-// 週鍵：以週一為第一天，取當週週一的日期作為唯一鍵
-function fweek(d){
-  const day=d.getDay(); // 0=Sun,1=Mon,...,6=Sat
-  const diff=day===0?-6:1-day; // 距週一天數（週日往前6天）
-  const mon=new Date(d);
-  mon.setDate(d.getDate()+diff);
-  const sun=new Date(mon);
-  sun.setDate(mon.getDate()+6);
-  return fd(mon)+'~'+fd(sun); // 鍵格式：週一~週日
-}
-// 週顯示標籤
-function fweekLabel(d){
-  const day=d.getDay();
-  const diff=day===0?-6:1-day;
-  const mon=new Date(d);mon.setDate(d.getDate()+diff);
-  const sun=new Date(mon);sun.setDate(mon.getDate()+6);
-  const fmt=x=>`${String(x.getMonth()+1).padStart(2,'0')}/${String(x.getDate()).padStart(2,'0')}`;
-  return`${mon.getFullYear()} ${fmt(mon)}~${fmt(sun)}`;
-}function dateStamp(){const n=new Date();return`${n.getFullYear()}${String(n.getMonth()+1).padStart(2,'0')}${String(n.getDate()).padStart(2,'0')}`;}
+function dateStamp(){const n=new Date();return`${n.getFullYear()}${String(n.getMonth()+1).padStart(2,'0')}${String(n.getDate()).padStart(2,'0')}`;}
 function downloadFile(content,filename,type){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([content],{type}));a.download=filename;a.click();URL.revokeObjectURL(a.href);}
 function parseCsvRow(row){const result=[];let cur='',inQ=false;for(let i=0;i<row.length;i++){const c=row[i];if(c==='"'){if(inQ&&row[i+1]==='"'){cur+='"';i++;}else{inQ=!inQ;}}else if(c===','&&!inQ){result.push(cur);cur='';}else cur+=c;}result.push(cur);return result;}
 
-// ═══ 示範資料 ═══
-function seedDemo(){
-  if(getTx().length)return;
-  const prods=getProds();const pkeys=Object.keys(prods);const txs=[];const now=new Date();
-  for(let i=30;i>=0;i--){
-    const d=new Date(now);d.setDate(d.getDate()-i);
-    for(let j=0;j<Math.floor(Math.random()*6)+1;j++){
-      d.setHours(9+Math.floor(Math.random()*12),Math.floor(Math.random()*60));
-      const items=[];
-      for(let k=0;k<Math.floor(Math.random()*4)+1;k++){
-        const bc=pkeys[Math.floor(Math.random()*pkeys.length)];const p=prods[bc];
-        const ex=items.find(x=>x.barcode===bc);
-        if(ex)ex.qty++;else items.push({barcode:bc,name:p.name,price:p.price,qty:1});
-      }
-      const sub=items.reduce((s,i)=>s+i.price*i.qty,0);
-      txs.push({id:'TX'+d.getTime().toString(36).toUpperCase(),date:d.toISOString(),items,subtotal:sub,total:sub});
-    }
-  }
-  saveTx(txs);
-}
 
 // ═══ 掃描模式切換 ═══
 let scanMode = 'hw'; // 'cam' | 'hw'
@@ -2941,9 +2957,11 @@ document.addEventListener('keydown', function(e){
   if(!document.getElementById('page-pos').classList.contains('active')) return;
   if(document.querySelector('.overlay.open') || document.querySelector('.review-overlay.open')) return;
 
-  const tag = document.activeElement ? document.activeElement.tagName : '';
-  // 若有真實輸入框有焦點，交由該 input 自行處理（qty-input 有 qtyKeydown）
-  if(tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+  // ★ v1.2.18：只有「文字輸入類」元素有焦點時才交給它自行處理。
+  //   舊版只要焦點在任何 INPUT 就直接 return：收銀員點過「賒帳」核取方塊後，焦點會留在 checkbox 上，
+  //   之後硬體掃描器的所有按鍵都被忽略（掃了沒反應、也沒有任何錯誤提示），直到點其他地方才恢復。
+  const ae = document.activeElement;
+  if(ae && ae.matches && ae.matches('select, textarea, input:not([type=checkbox]):not([type=radio]):not([type=button]):not([type=submit]):not([type=file])')) return;
 
   if(e.key === 'Enter'){
     e.preventDefault();
@@ -2988,12 +3006,6 @@ function flashHwInput(type){
 }
 
 
-function focusHwIfNeeded(){
-  // HID 掃描器不需要任何 input 有焦點，global keydown 直接接收
-}
-function blurHwInput(){
-  // 不再需要，保留相容性
-}
 
 // ── 數量欄掃描器偵測 ──
 // HID 掃描器不需要任何 input 有焦點，無需點擊重新聚焦處理
@@ -3028,29 +3040,6 @@ function initStaticScrollTops(){
     if(el) attachInnerScrollTop(el);
   });
 }
-
-// 動態容器：modal（每次開啟時附加）、nobc-list-body（renderNobcListModal 後）
-const _origOpenModal = openModal;
-window.openModal = function(id){
-  _origOpenModal(id);
-  // mbox 內容捲動
-  const overlay=document.getElementById(id);
-  if(overlay){
-    const mbox=overlay.querySelector('.mbox');
-    if(mbox) setTimeout(()=>attachInnerScrollTop(mbox), 50);
-    // nobc-list modal 的 nobc-list-body
-    const nb=overlay.querySelector('#nobc-list-body');
-    if(nb) setTimeout(()=>attachInnerScrollTop(nb), 50);
-  }
-};
-
-// nobc-list-body 在 renderNobcListModal 重建後重新附加
-const _origRenderNobc = renderNobcListModal;
-window.renderNobcListModal = function(){
-  _origRenderNobc();
-  const nb=document.getElementById('nobc-list-body');
-  if(nb){ nb._fabAttached=false; setTimeout(()=>attachInnerScrollTop(nb),30); }
-};
 
 // prod-main-area 本身不 overflow，主頁面捲動，全頁 FAB 已覆蓋，無需 inner scroll fab
 
@@ -3227,7 +3216,6 @@ function _loadHeldCarts(){
     if(heldCarts.length) renderHoldBar();
   }catch(e){ heldCarts=[]; }
 }
-let heldCarts = []; // [{id, items, savedAt}]
 
 function holdCart(){
   if(!cart.length) return;
@@ -3300,6 +3288,32 @@ function renderHoldBar(){
 // ★ 應用程式版本號（與 pos-sw.js VER 保持一致，方便對照）
 // ══════════════════════════════════════════════════════════
 // 版本更新紀錄 CHANGELOG
+// ──────────────────────────────────────────────────────────
+// v1.2.18（程式碼健檢第二輪：資料遺失 / 安全性 / 一致性修正 + 重構；詳見各處 ★ v1.2.18 註解）
+//   [Security]
+//   1. renderRecentTx：交易 id / qty 未妥善轉義（線上訂單經「計入報表」後成為交易，來源是顧客可寫入的
+//      Firebase）→ 儲存型 XSS。id 改 jsArg()、qty 改 num()、items 改 safeArray()。
+//      executeReportOrder 另於入庫前將 items 的 barcode/name/price/qty 強制轉成安全型別。
+//   2. CSV 匯出：品名以 = + - @ 開頭時前綴單引號，防 Excel 公式注入。
+//   [Data-loss]
+//   3. confirmCheckout：賒帳需 await 收據截圖，期間重複點「確定結帳」會產生重複交易 → 加入重入鎖；
+//      並於 await 前快照購物車，避免截圖期間掃入的商品被誤算進該筆交易（且不再被默默清掉）。
+//   4. 所有 save* 改走 lsSet()：localStorage 容量滿時提示並保留購物車，不再「交易沒存到卻回到收銀台」。
+//   5. clearAllProducts：改寫入空容器；舊版 removeItem 會讓 getProds() 重新灌入 10 筆示範商品。
+//   6. fbScheduleSave：寫入失敗時將路徑排回佇列並 15 秒後重試。
+//   7. executeReportOrder：會員累計（orderCount/totalSpent）改為冪等，重按「計入報表」不再重複累加。
+//   8. 目前購物車草稿存 sessionStorage，重整 / SW 更新重載後自動還原；SW 更新重載延後到結帳閒置時。
+//   [Bug]
+//   9. 點過「賒帳」核取方塊後硬體掃描器整個失效（焦點留在 checkbox，全域 keydown 見 INPUT 即 return）。
+//   10. importProducts：補上條碼（Firebase 鍵值）與負價格驗證，並回報略過筆數、保留 outOfStock。
+//   11. saveNewProduct / saveEditProduct：無對象時不再建立 "null" 幽靈商品；saveAddProduct 覆蓋既有條碼前確認。
+//   12. 相機啟動失敗釋放串流；掃描迴圈加世代號，避免停止→開始後雙迴圈；ZXing 改延遲載入。
+//   13. loadHtml2Canvas 失敗後可重試；SW 註冊自重載後不再 return 掉更新偵測；saveProds 同步 product_order。
+//   [Refactor]
+//   14. 抽出 prodCardHtml()（商品卡片 3 份重複 → 1 份）；移除 save*/openModal/renderNobcListModal/fbPullAll
+//       的事後 monkey-patch，改為直接寫在本體；_initApp 合併雙重初始化；移除無任何呼叫點的死碼
+//       （setQty、checkEAN13、isEAN13、getCatIcon、seedDemo、focusHwIfNeeded、blurHwInput 與
+//       無入口的每日/週/月報表 renderDaily/Weekly/Monthly、showDrilldown、fd/fm/fweek/fweekLabel、m-drill 視窗）。
 // ──────────────────────────────────────────────────────────
 // v1.2.17（本週交易明細「品項摘要」平板/電腦模式不再截斷）
 //   1. [UX] renderRecentTx 組出的品項摘要（summary）原本不分裝置，一律只取
@@ -3496,7 +3510,7 @@ function renderHoldBar(){
 //   - Firebase onValue 跳過 initial fire，防止自迴響
 //   - 分鍵追蹤寫入，避免全量覆寫
 // ══════════════════════════════════════════════════════════
-const APP_VERSION = '1.2.17';
+const APP_VERSION = '1.2.18';
 
 // 將版本號顯示於 nav brand（DOMContentLoaded 後確保元素存在）
 document.addEventListener('DOMContentLoaded', () => {
@@ -3508,6 +3522,7 @@ const FB_CFG_KEY = 'pos_firebase_cfg';
 let _fbConnected = false;
 let _fbListeners = {};
 let _fbSaveTimer = null;
+let _fbRetryTimer = null; // 寫入失敗後的重試計時器
 // ★ 防止「自迴響」：正在寫入 Firebase 期間，監聽器回呼一律忽略
 let _fbWriting = false;
 // ★ 分鍵追蹤：只寫真正變動的子路徑，避免整棵樹全量覆寫
@@ -3590,6 +3605,11 @@ async function fbPullAll(){
     console.error('[Firebase pull]',e);
     setFbStatus('error','☁ 同步失敗：'+e.message);
   }
+  // ★ v1.2.18：原本在檔案後段以 DOMContentLoaded 事後包裝 window.fbPullAll 才載入線上訂單；
+  //   Firebase 若在 DOMContentLoaded 之前就緒，waitFbReady 會呼叫到未包裝的版本 → 線上訂單永不載入、
+  //   新訂單提示音也不會響。改為直接寫在本體，與時序無關。
+  await loadOnlineOrders();
+  listenOnlineOrders();
 }
 
 // ── 即時監聽 ──
@@ -3629,6 +3649,7 @@ function fbScheduleSave(key){
       ? [..._pendingSaveKeys]
       : ['products','nobc_products','transactions','product_order'];
     _pendingSaveKeys.clear();
+    clearTimeout(_fbRetryTimer);
 
     setFbStatus('connecting','☁ 儲存中...');
     // ★ 設旗標：讓監聽器忽略自己引發的回呼（防自迴響）
@@ -3673,19 +3694,18 @@ function fbScheduleSave(key){
     }catch(e){
       console.error('[Firebase save]',e);
       setFbStatus('error','☁ 儲存失敗：'+e.message);
+      // ★ v1.2.18：失敗的路徑重新排回佇列並於 15 秒後重試。
+      //   舊版在寫入前就已清空 _pendingSaveKeys，失敗後這批變更不會再被同步，
+      //   必須等下一次剛好改到同一類資料才會補上（營業日最後一筆交易可能永遠沒上雲）。
+      keys.forEach(k=>_pendingSaveKeys.add(k));
+      clearTimeout(_fbRetryTimer);
+      _fbRetryTimer=setTimeout(()=>{ if(_pendingSaveKeys.size) fbScheduleSave(); },15000);
     } finally {
       // 略延遲才清旗標，確保 Firebase push 的 listener 回呼都已被忽略
       setTimeout(()=>{ _fbWriting = false; }, 800);
     }
   },600);
 }
-
-// ── 覆寫 save 函式（傳入對應 key，只寫變動路徑）──
-const _origSaveProds2=saveProds, _origSaveProdOrder2=saveProdOrder, _origSaveNobcProds2=saveNobcProds, _origSaveTx2=saveTx;
-window.saveProds     = function(o){ _origSaveProds2(o);       fbScheduleSave('products'); };
-window.saveProdOrder = function(a){ _origSaveProdOrder2(a);   fbScheduleSave('product_order'); };
-window.saveNobcProds = function(a){ _origSaveNobcProds2(a);   fbScheduleSave('nobc_products'); };
-window.saveTx        = function(a){ _origSaveTx2(a);          fbScheduleSave('transactions'); };
 
 // ── 等待 module 就緒後連線 ──
 function waitFbReady(cb){
@@ -4021,10 +4041,18 @@ async function executeReportOrder(orderId){
 
   // 1. 計入當日報表（建立一筆 TX 記錄，source 標記為 online）
   const now = new Date();
-  const orderItems = safeArray(o.items);
+  // ★ v1.2.18 安全性：線上訂單內容來自 Firebase（顧客端可寫入），不可原樣存成本機交易。
+  //   保留原有欄位（REPORT 系統可能會讀），但把渲染會用到的欄位強制轉成安全型別。
+  const orderItems = safeArray(o.items).filter(Boolean).map(i=>({
+    ...i,
+    barcode: String(i.barcode ?? ''),
+    name:    String(i.name ?? ''),
+    price:   num(i.price),
+    qty:     Math.max(1, Math.floor(num(i.qty, 1))),
+  }));
   const orderTotal = o.total != null ? num(o.total) : sumItems(orderItems);
   const tx = {
-    id:       o.id,
+    id:       String(o.id),
     date:     now.toISOString(),
     source:   'online',
     memberId: o.memberId||null,
@@ -4034,24 +4062,32 @@ async function executeReportOrder(orderId){
   };
   const txList = getTx();
   // 防止重複計入
-  if(!txList.find(t=>t.id===o.id)){
+  if(!txList.find(t=>t.id===tx.id)){
     txList.push(tx);
-    saveTx(txList);
+    if(!saveTx(txList)) return; // 儲存失敗（已提示）→ 不可繼續標記為已計入
   }
 
   // 2. 若有會員，移至該會員訂單歷史（Firebase）
   if(o.memberId && window._fbSet){
     try{
-      await window._fbSet(`shop/members/${o.memberId}/orderHistory/${o.id}`, {
-        ...o, reportedAt: now.toISOString()
-      });
-      // 更新會員統計
+      const histPath = `shop/members/${o.memberId}/orderHistory/${o.id}`;
+      // ★ v1.2.18 冪等：若這張單已寫過會員歷史就不再累加 orderCount / totalSpent。
+      //   舊版在「第 3 步標記 reported」寫入失敗後重按「計入報表」，會員累計次數與金額會重複加總。
+      let already = false;
       if(window._fbGet){
-        const mSnap = await window._fbGet(`shop/members/${o.memberId}`);
-        if(mSnap && mSnap.val()){
-          const m = mSnap.val();
-          await window._fbSet(`shop/members/${o.memberId}/orderCount`, num(m.orderCount)+1);
-          await window._fbSet(`shop/members/${o.memberId}/totalSpent`, num(m.totalSpent)+orderTotal);
+        const hs = await window._fbGet(histPath);
+        already = !!(hs && hs.val());
+      }
+      if(!already){
+        await window._fbSet(histPath, { ...o, reportedAt: now.toISOString() });
+        // 更新會員統計
+        if(window._fbGet){
+          const mSnap = await window._fbGet(`shop/members/${o.memberId}`);
+          if(mSnap && mSnap.val()){
+            const m = mSnap.val();
+            await window._fbSet(`shop/members/${o.memberId}/orderCount`, num(m.orderCount)+1);
+            await window._fbSet(`shop/members/${o.memberId}/totalSpent`, num(m.totalSpent)+orderTotal);
+          }
         }
       }
     }catch(e){ console.warn('[POS] reportOrder member update fail:',e); }
@@ -4062,7 +4098,7 @@ async function executeReportOrder(orderId){
   if(ord) ord.status = 'reported';
   if(window._fbSet){
     try{ await window._fbSet(`shop/online_orders/${orderId}/status`, 'reported'); }
-    catch(e){}
+    catch(e){ console.warn('[POS] reportOrder status fail:',e); }
   }
 
   renderOnlineOrders(); updateOnlineBadge();
@@ -4089,28 +4125,21 @@ async function updateOrderStatus(orderId,status){
   }
 }
 
-// ── fbPullAll 擴充 ──
-window._fbPullAllExtended = true;
-const _origFbPullAllRef = { fn: null };
-document.addEventListener('DOMContentLoaded', () => {
-  if (typeof fbPullAll === 'function') {
-    _origFbPullAllRef.fn = fbPullAll;
-    window.fbPullAll = async function() {
-      if (_origFbPullAllRef.fn) await _origFbPullAllRef.fn();
-      await loadOnlineOrders();
-      // ★ Fix: listenOnlineOrders 內部已做 unsubscribe + re-subscribe，
-      //   多次呼叫 fbPullAll 不會堆疊 listener。
-      listenOnlineOrders();
-    };
-  }
-});
-
 /* ══════════════════════════════════════════════
    POS PWA：Service Worker + 安裝 + 離線偵測
 ══════════════════════════════════════════════ */
 let _posInstallPrompt = null;
 let _posSwReg         = null;
 let _posSwRefreshing  = false;
+let _posReloadWhenIdle   = null;
+// ★ v1.2.18：新版 SW 接管後，若收銀員正在結帳（購物車有商品 / 結帳進行中 / 收據背景上傳中），
+//   不立即 location.reload()，改為輪詢等閒置後再重載。舊版一律立刻重載：
+//   (1) 購物車內容消失；(2) 賒帳收據的 ImgBB 背景上傳被中斷，receiptUrl 永遠寫不回去。
+function _posTryIdleReload(){
+  if(!_posReloadWhenIdle) return;
+  if(cart.length || _checkingOut || _pendingUploads>0){ setTimeout(_posTryIdleReload, 2000); return; }
+  const go=_posReloadWhenIdle; _posReloadWhenIdle=null; go();
+}
 
 function initPosPWA() {
   // ── Service Worker 註冊 ──
@@ -4120,12 +4149,12 @@ function initPosPWA() {
         _posSwReg = reg;
         console.log('[POS-SW] registered:', reg.scope);
 
-        // ★ 防止無限刷新：若是 SW 更新後自動 reload 進來的，跳過這次更新偵測
-        if (sessionStorage.getItem('pos-sw-reloading')) {
-          sessionStorage.removeItem('pos-sw-reloading');
-          console.log('[POS-SW] skipping update check after self-reload');
-          return;
-        }
+        // ★ v1.2.18：僅清除「剛由 SW 更新觸發重新載入」的旗標。
+        //   舊版在此直接 return，使自動重載後的整個執行期間都沒有註冊 updatefound 偵測、
+        //   30 分鐘定時檢查與回前台檢查——POS 長時間開著時再也收不到後續更新。
+        //   防止無限重載靠的是 _posSwRefreshing 與 controllerchange 只在 controller 真正變更時觸發，
+        //   並不需要在這裡 return。
+        sessionStorage.removeItem('pos-sw-reloading');
 
         // 偵測新版本
         reg.addEventListener('updatefound', () => {
@@ -4165,11 +4194,13 @@ function initPosPWA() {
 
     // 新版 SW 接管後自動 reload（★ 先寫 sessionStorage 旗標再 reload，防止迴圈）
     navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (!_posSwRefreshing) {
-        _posSwRefreshing = true;
-        sessionStorage.setItem('pos-sw-reloading', '1'); // ★ 關鍵：防止 reload 後再次觸發
+      if (_posSwRefreshing) return;
+      _posSwRefreshing = true;
+      _posReloadWhenIdle = () => {
+        sessionStorage.setItem('pos-sw-reloading', '1'); // 旗標：重載後不再重複處理
         location.reload();
-      }
+      };
+      _posTryIdleReload();
     });
   }
 
