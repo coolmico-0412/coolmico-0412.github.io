@@ -2,15 +2,18 @@
 <html lang="zh-TW">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <link rel="manifest" href="report-manifest.json">
 <meta name="theme-color" content="#1e3a8a">
 <meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="REPORT">
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 30 30'%3E%3Crect width='30' height='30' rx='6' fill='%232563eb'/%3E%3Ctext x='15' y='22' text-anchor='middle' font-size='18' fill='white'%3E📊%3C/text%3E%3C/svg%3E">
 <title>REPORT</title>
-<link href="https://fonts.googleapis.com/css2?family=Sarabun:wght@300;400;500;600;700&family=Noto+Sans+TC:wght@400;500;700&family=Space+Mono:wght@400;700&display=swap" rel="stylesheet">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link crossorigin="anonymous" href="https://fonts.googleapis.com/css2?family=Sarabun:wght@300;400;500;600;700&family=Noto+Sans+TC:wght@400;500;700&family=Space+Mono:wght@400;700&display=swap" rel="stylesheet">
 <style>
 /* ══════════════════════════════
    CSS VARIABLES（與 POS.html 完全一致）
@@ -530,24 +533,23 @@ try { cfg = JSON.parse(localStorage.getItem(FB_CFG_KEY) || 'null'); } catch(e) {
 if (!cfg || !cfg.databaseURL) cfg = FB_DEFAULT;
 try {
   const { initializeApp } = await import("https://www.gstatic.com/firebasejs/12.13.0/firebase-app.js");
-  const { getDatabase, ref, get, onValue } = await import("https://www.gstatic.com/firebasejs/12.13.0/firebase-database.js");
+  const { getDatabase, ref, get } = await import("https://www.gstatic.com/firebasejs/12.13.0/firebase-database.js");
   const { getAuth, signInAnonymously } = await import("https://www.gstatic.com/firebasejs/12.13.0/firebase-auth.js");
   const app = initializeApp(cfg, 'report-app');
   const db  = getDatabase(app);
   // ★ 匿名登入（無畫面、無感）：搭配資料庫規則 auth != null
   await signInAnonymously(getAuth(app));
-  window._rptFbGet     = (path) => get(ref(db, path));
-  window._rptFbOnValue = (path, cb) => onValue(ref(db, path), cb);
   window._rptFbReady   = true;
-  // 從 Firebase 同步最新資料到 localStorage
   syncFromFirebase(db, ref, get);
 } catch(e) {
   console.warn('[REPORT Firebase]', e);
   window._rptFbReady = false;
+  window._rptDataReady = true;
   document.dispatchEvent(new Event('report-data-ready'));
 }
 
 async function syncFromFirebase(db, ref, get) {
+  let ok = false;
   try {
     const snap = await get(ref(db, 'pos'));
     if (snap.exists()) {
@@ -556,7 +558,11 @@ async function syncFromFirebase(db, ref, get) {
       if (d.nobc_products)  localStorage.setItem('pos_nobc_products', JSON.stringify(d.nobc_products));
       if (d.transactions)   localStorage.setItem('pos_transactions',  JSON.stringify(d.transactions));
     }
+    ok = true;
   } catch(e) { console.warn('[REPORT sync]', e); }
+  window._rptSyncOk    = ok;
+  window._rptDataReady = true;          // 供 DOMContentLoaded 判斷同步是否已先完成（避免錯過事件）
+  window._rptInvalidate?.();            // 清除記憶體快取，讓畫面讀到剛同步的資料
   document.dispatchEvent(new Event('report-data-ready'));
 }
 </script>
@@ -602,9 +608,10 @@ try {
      controllerchange。這會導致「已載入的頁面繼續跑舊的 JS，
      但底層 fetch 已經換成新版 SW/快取」的不一致狀態。
      這裡補上：換手後重新整理一次（用旗標避免重複觸發）。 */
+  const _hadController = !!navigator.serviceWorker.controller;   // 首次安裝時 clients.claim() 也會觸發 controllerchange，不應重整
   let _swRefreshed = false;
   navigator.serviceWorker.addEventListener('controllerchange', () => {
-    if (_swRefreshed) return;
+    if (!_hadController || _swRefreshed) return;
     _swRefreshed = true;
     window.location.reload();
   });
@@ -682,11 +689,11 @@ function applyDark(dark){
 
 <!-- ── NAV ── -->
 <nav>
-  <div class="brand">REPORT<span class="brand-ver">v1.1.1</span></div>
-  <button class="nav-tab active" onclick="showPage('overview',this)">📊 總覽<span class="zh">Dashboard</span></button>
-  <button class="nav-tab" onclick="showPage('restock',this)">📦 庫存清單<span class="zh">Inventory</span></button>
-  <button class="nav-tab" onclick="showPage('ranking',this)">🏆 排行<span class="zh">Ranking</span></button>
-  <button class="nav-tab" onclick="showPage('transactions',this)">📋 銷售報表<span class="zh">Transactions</span></button>
+  <div class="brand">REPORT<span class="brand-ver">v1.2.0</span></div>
+  <button class="nav-tab active" data-page="overview" onclick="showPage('overview',this)">📊 總覽<span class="zh">Dashboard</span></button>
+  <button class="nav-tab" data-page="restock" onclick="showPage('restock',this)">📦 庫存清單<span class="zh">Inventory</span></button>
+  <button class="nav-tab" data-page="ranking" onclick="showPage('ranking',this)">🏆 排行<span class="zh">Ranking</span></button>
+  <button class="nav-tab" data-page="transactions" onclick="showPage('transactions',this)">📋 銷售報表<span class="zh">Transactions</span></button>
   <button class="btn-dark" id="btn-dark-toggle" onclick="toggleDark()" title="切換暗色模式">🌙</button>
   <button class="nav-install" id="btn-pwa-install" onclick="pwaTriggerInstall()" style="display:none">⬇ 安裝應用</button>
 </nav>
@@ -998,9 +1005,37 @@ function getCatInfo(id){
 }
 
 /* ── DATA ACCESS（與 POS.html 完全一致）── */
-function getProds(){try{return JSON.parse(localStorage.getItem('pos_products')||'{}')}catch{return {};}}
-function getNobcProds(){try{return JSON.parse(localStorage.getItem('pos_nobc_products')||'[]')}catch{return [];}}
-function getTx(){try{return JSON.parse(localStorage.getItem('pos_transactions')||'[]')}catch{return [];}}
+/* 記憶體快取：避免每次 render 都對整份 localStorage 重新 JSON.parse（交易越多越慢）。
+   寫入一律走 saveStore()；Firebase 同步完成、或其他分頁改動 pos_* 時會失效重讀。 */
+const _store = new Map();
+function _readStore(key, fallback){
+  if(!_store.has(key)){
+    let v; try{ v = JSON.parse(localStorage.getItem(key)); }catch{ v = null; }
+    _store.set(key, v ?? fallback);
+  }
+  return _store.get(key);
+}
+function saveStore(key, val){
+  _store.set(key, val);
+  if(key==='pos_transactions') _store.delete('tx:norm');
+  localStorage.setItem(key, JSON.stringify(val));
+}
+window._rptInvalidate = () => _store.clear();
+window.addEventListener('storage', e => { if(!e.key || e.key.startsWith('pos_')) _store.clear(); });
+
+function getProds(){ const v=_readStore('pos_products',{}); return v && typeof v==='object' && !Array.isArray(v) ? v : {}; }
+function getNobcProds(){ const v=_readStore('pos_nobc_products',[]); return Array.isArray(v) ? v : []; }
+/* 交易：丟掉日期無效的列，並保證 items 為陣列、total 為數字，
+   避免單筆壞資料讓整頁 render 中斷 */
+function getTx(){
+  if(!_store.has('tx:norm')){
+    const raw = _readStore('pos_transactions',[]);
+    _store.set('tx:norm', (Array.isArray(raw)?raw:[])
+      .filter(t => t && !isNaN(Date.parse(t.date)))
+      .map(t => ({...t, total:+t.total||0, items:Array.isArray(t.items)?t.items:[]})));
+  }
+  return _store.get('tx:norm');
+}
 
 /* ── DATE HELPERS（固定 UTC+8 台灣時區，不受瀏覽器設定影響）──
    修正原因：POS 以 UTC 儲存交易時間（new Date().toISOString()）。
@@ -1073,6 +1108,7 @@ function showPage(id, btn){
   document.querySelectorAll('.nav-tab').forEach(t=>t.classList.remove('active'));
   document.getElementById('page-'+id).classList.add('active');
   if(btn) btn.classList.add('active');
+  if(location.hash!=='#'+id) history.replaceState(null,'','#'+id);
   if(id==='overview')     renderOverview();
   if(id==='restock')      renderRestock();
   if(id==='ranking')      renderRanking();
@@ -1166,8 +1202,6 @@ function calcRestock(){
    ══════════════════════════════ */
 function renderOverview(){
   const txList = getTx();
-  const prods  = getProds();
-  const nobcPs = getNobcProds();
   const now    = new Date();
   const todayStr = fd(now);
   const monthStr = fm(now);
@@ -1199,6 +1233,7 @@ function renderOverview(){
      本週只算了 2 天、上週卻算了完整 7 天，會出現「業績暴跌」的
      錯誤訊號。改成跟月份一樣，對齊到實際上一個日曆週。 */
   const twNow = toTW8(now);
+  const todayDow = (twNow.getUTCDay()+6)%7, todayDom = twNow.getUTCDate();   // 同期比較用
   let prevMonthY = twNow.getUTCFullYear(), prevMonthM = twNow.getUTCMonth()-1;
   if(prevMonthM < 0){ prevMonthM = 11; prevMonthY--; }
   const prevMonthStr = prevMonthY + '-' + pad(prevMonthM+1);
@@ -1223,16 +1258,18 @@ function renderOverview(){
     if(ws===weekStr)       wTotal+=tx.total;
     if(ms===monthStr)      mTotal+=tx.total;
     if(ds>=rangeCutoff && ds<=todayStr){rangeTotal+=tx.total;rangeCount++;}
-    if(ws===prevWeekStr)   prevWTotal+=tx.total;
-    if(ms===prevMonthStr)  prevMTotal+=tx.total;
+    /* ★ 同期比較：本週/本月尚未過完，只拿上週/上月「同樣經過天數」來比，
+       否則月初/週初永遠顯示「業績暴跌」 */
+    if(ws===prevWeekStr  && (toTW8(d).getUTCDay()+6)%7 <= todayDow) prevWTotal+=tx.total;
+    if(ms===prevMonthStr && toTW8(d).getUTCDate()      <= todayDom) prevMTotal+=tx.total;
   });
 
-  const diff = (a,b)=>{
+  const diff = (a,b,lbl='較前期')=>{
     const p=pct(a,b);
     if(p===0) return `<span class="kpi-diff eq">→ 持平</span>`;
     return p>0
-      ? `<span class="kpi-diff up">↑ +${p}% 較前期</span>`
-      : `<span class="kpi-diff dn">↓ ${Math.abs(p)}% 較前期</span>`;
+      ? `<span class="kpi-diff up">↑ +${p}% ${lbl}</span>`
+      : `<span class="kpi-diff dn">↓ ${Math.abs(p)}% ${lbl}</span>`;
   };
 
   document.getElementById('kpi-today').textContent    = 'NT$ '+tTotal;
@@ -1240,9 +1277,9 @@ function renderOverview(){
   document.getElementById('kpi-yesterday').textContent = 'NT$ '+yestTotal;
   document.getElementById('kpi-yesterday-diff').innerHTML = diff(yestTotal, dayBefore2Total);
   document.getElementById('kpi-week').textContent     = 'NT$ '+wTotal;
-  document.getElementById('kpi-week-diff').innerHTML   = diff(wTotal, prevWTotal);
+  document.getElementById('kpi-week-diff').innerHTML   = diff(wTotal, prevWTotal, '較上週同期');
   document.getElementById('kpi-month').textContent    = 'NT$ '+mTotal;
-  document.getElementById('kpi-month-diff').innerHTML  = diff(mTotal, prevMTotal);
+  document.getElementById('kpi-month-diff').innerHTML  = diff(mTotal, prevMTotal, '較上月同期');
   /* 期間筆數 & 平均單筆固定以近 30 天計算 */
   document.getElementById('kpi-count').textContent    = rangeCount+' 筆';
   document.getElementById('kpi-count-sub').textContent = '日均 '+(rangeCount/rangeDays).toFixed(1)+' 筆';
@@ -1321,7 +1358,7 @@ function renderOverview(){
       const p=(w.total/maxWk*100).toFixed(1);
       const isCur=k===curWkKey;
       return `<div class="wk-row">
-        <div class="wk-lbl" style="${isCur?'color:var(--accent);font-weight:700':''}">${i===0?'本週':i===1?'上週':w.label}</div>
+        <div class="wk-lbl" style="${isCur?'color:var(--accent);font-weight:700':''}">${k===curWkKey?'本週':k===prevWeekStr?'上週':w.label}</div>
         <div class="wk-track"><div class="wk-fill" style="width:${p}%;background:${isCur?'var(--accent)':i<2?'#93c5fd':'#dbeafe'}"></div></div>
         <div class="wk-val" style="${isCur?'color:var(--accent)':''}">NT$ ${w.total.toLocaleString()}</div>
       </div>`;
@@ -1356,25 +1393,27 @@ let _restockSortKey      = 'suggested';
 let _restockSortAsc      = false;
 let _currentFilteredData = [];   // 僅供記憶體內使用，不寫入雲端
 
-/* 點貨數量：純記憶體暫存，刷新後清空，不同步到 Firebase */
-let _restockQty = {};  // { productName: number }
+/* 點貨數量：只存在本機 sessionStorage（關閉分頁/App 即清空），不同步到 Firebase。
+   用 sessionStorage 是因為 SW 更新會自動重整頁面，純記憶體會讓填到一半的數字消失 */
+let _restockQty = (()=>{ try{ return JSON.parse(sessionStorage.getItem('report_restock_qty')||'{}'); }catch{ return {}; } })();
+function _saveQty(){ try{ sessionStorage.setItem('report_restock_qty', JSON.stringify(_restockQty)); }catch{} }
 
 function setRestockQtyByIdx(idx, rawVal){
   const prod = _currentFilteredData[idx];
   if(!prod) return;
-  const val = Math.max(0, parseInt(rawVal)||0);
-  _restockQty[prod.name] = val;
-  // 更新輸入框外觀
+  const val = Math.max(0, parseInt(rawVal,10)||0);
+  if(val) _restockQty[prod.name] = val; else delete _restockQty[prod.name];
+  _saveQty();
+  /* 不回寫 input.value：原本 oninput 內 inp.value=val 會在使用者清空欄位時立刻塞回 0，
+     導致無法刪除重打。數值在 onchange 時才整理 */
   const inp = document.querySelector(`#rk-tbody .rk-tr[data-rk-idx="${idx}"] .restock-qty-input`);
-  if(inp){
-    inp.value = val;
-    inp.classList.toggle('has-val', val > 0);
-  }
+  if(inp) inp.classList.toggle('has-val', val > 0);
 }
 
 /* 清空所有補貨數量歸零 */
 function clearAllRestockQty(){
   _restockQty = {};
+  _saveQty();
   document.querySelectorAll('.restock-qty-input').forEach(inp=>{
     inp.value = 0;
     inp.classList.remove('has-val');
@@ -1397,13 +1436,13 @@ function setCategoryForProduct(el){
   for(const [,p] of Object.entries(prods)){
     if(p.name===name){ p.category=newCat; updProd=true; }
   }
-  if(updProd) localStorage.setItem('pos_products', JSON.stringify(prods));
+  if(updProd) saveStore('pos_products', prods);
 
   // 持久化至 localStorage：pos_nobc_products（無條碼商品）
   const nobcPs = getNobcProds();
   let updNbc = false;
   nobcPs.forEach(p=>{ if(p.name===name){ p.category=newCat; updNbc=true; } });
-  if(updNbc) localStorage.setItem('pos_nobc_products', JSON.stringify(nobcPs));
+  if(updNbc) saveStore('pos_nobc_products', nobcPs);
 
   // 視覺回饋
   el.classList.add('changed');
@@ -1494,6 +1533,7 @@ function applyRestockFilter(){
           <input type="number" class="restock-qty-input${qty>0?' has-val':''}"
             min="0" value="${qty}" data-rk-idx="${i}"
             oninput="setRestockQtyByIdx(${i}, this.value)"
+            onchange="this.value=Math.max(0,parseInt(this.value,10)||0)"
             onclick="this.select()">
         </td>
         <td class="rk-td">
@@ -1501,7 +1541,7 @@ function applyRestockFilter(){
             ${thumbHTML(p.name)}
             <div>
               <div class="pname">${h(p.name)}</div>
-              <div class="pbc">${p.barcode||'無條碼'}</div>
+              <div class="pbc">${h(p.barcode||'無條碼')}</div>
             </div>
           </div>
         </td>
@@ -1538,11 +1578,10 @@ function printRestockOnly(){
     if(qty === 0) tr.classList.add('print-hide-row');
   });
 
-  window.print();
-
-  setTimeout(()=>{
+  window.addEventListener('afterprint', ()=>{
     document.querySelectorAll('.print-hide-row').forEach(el=>el.classList.remove('print-hide-row'));
-  }, 1500);
+  }, {once:true});
+  window.print();
 }
 
 /* ── CSV 匯出：只輸出補貨數 > 0 的品項（純記憶體，不寫 Firebase）── */
@@ -1623,7 +1662,8 @@ function renderRanking(){
     ...Object.values(prods).filter(p=>!p.special).map(p=>({name:p.name,cat:p.category||'other'})),
     ...nobcPs.filter(p=>!p.special).map(p=>({name:p.name,cat:p.category||'other'}))
   ];
-  const slow=allProds.filter(p=>!soldNames.has(p.name));
+  const _seen=new Set();
+  const slow=allProds.filter(p=>!soldNames.has(p.name) && !_seen.has(p.name) && _seen.add(p.name));
   const slowEl=document.getElementById('rank-slow');
   const slowSubEl=document.getElementById('rank-slow-sub');
   if(slowSubEl) slowSubEl.textContent=`近 ${days} 天未售出`;
@@ -1665,11 +1705,18 @@ function renderRankTable(id, entries, unit, maxVal, color, isMoney=false){
 }
 
 /* ── CSV DOWNLOAD ── */
+/* 字串開頭是 = + - @ 時加 ' 前綴，避免 Excel 把商品名稱當公式執行（CSV injection） */
+function csvCell(v){
+  let t = String(v??'');
+  if(typeof v==='string' && /^[=+\-@\t\r]/.test(t)) t = "'" + t;
+  return `"${t.replace(/"/g,'""')}"`;
+}
 function downloadCSV(rows, filename){
-  const csv=rows.map(r=>r.map(v=>`"${String(v??'').replace(/"/g,'""')}"`).join(',')).join('\r\n');
-  const a=document.createElement('a');
-  a.href=URL.createObjectURL(new Blob(['\uFEFF'+csv],{type:'text/csv;charset=utf-8'}));
-  a.download=filename; a.click(); URL.revokeObjectURL(a.href);
+  const csv = rows.map(r=>r.map(csvCell).join(',')).join('\r\n');
+  const url = URL.createObjectURL(new Blob(['\uFEFF'+csv],{type:'text/csv;charset=utf-8'}));
+  const a   = Object.assign(document.createElement('a'),{href:url,download:filename});
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(()=>URL.revokeObjectURL(url),1000);   // 立刻 revoke 在部分瀏覽器會讓下載失敗
 }
 
 /* ══════════════════════════════════════════
@@ -1728,7 +1775,10 @@ function addCustomCategory(){
 }
 
 function deleteCustomCategory(id){
-  const inUse = _restockData.some(p=>p.category===id);
+  /* ★ 原本只檢查「有銷售紀錄」的商品（_restockData），沒賣過的商品用到此分類時
+     也會被允許刪除，造成商品分類懸空。改查完整商品資料庫 */
+  const inUse = Object.values(getProds()).some(p=>p.category===id)
+             || getNobcProds().some(p=>p.category===id);
   if(inUse){ showToast('此分類仍有商品在使用，無法刪除','err'); return; }
   if(!confirm('確定刪除此自訂分類？')) return;
   CATEGORIES = CATEGORIES.filter(c=>c.id!==id);
@@ -1823,23 +1873,11 @@ function importRestockCSV(event){
   reader.readAsText(file,'utf-8');
 }
 
-function parseCSVRow(row){
-  const result=[]; let cur='', inQ=false;
-  for(let i=0;i<row.length;i++){
-    const c=row[i];
-    if(c==='"'){ if(inQ&&row[i+1]==='"'){cur+='"';i++;} else inQ=!inQ; }
-    else if(c===','&&!inQ){ result.push(cur);cur=''; }
-    else cur+=c;
-  }
-  result.push(cur);
-  return result.map(s=>s.trim());
-}
-
 function parseAndApplyImportCSV(csvText){
-  const rows = csvText.split(/\r?\n/).map(r=>r.trim()).filter(Boolean);
+  const rows = parseCSV(csvText).map(r=>r.map(c=>c.trim()));
   if(rows.length<2){ showToast('CSV 格式錯誤或無資料','err'); return; }
 
-  const header = parseCSVRow(rows[0]);
+  const header = rows[0];
   const colName = header.findIndex(col=>/商品名稱|名稱|name/i.test(col));
   const colQty  = header.findIndex(col=>/補貨數|數量|qty|quantity/i.test(col));
   const colCat  = header.findIndex(col=>/分類|category|cat/i.test(col));
@@ -1855,9 +1893,10 @@ function parseAndApplyImportCSV(csvText){
 
   let matched=0, notFound=0, qtySet=0, catSet=0;
   const notFoundList=[];
+  const catChanges=new Map();     // name → categoryId，迴圈結束後一次寫入
 
   for(let i=1;i<rows.length;i++){
-    const cols = parseCSVRow(rows[i]);
+    const cols = rows[i];
     const name = cols[colName]||'';
     if(!name) continue;
 
@@ -1876,25 +1915,21 @@ function parseAndApplyImportCSV(csvText){
       const catZh = cols[colCat]||'';
       if(catZh){
         const cat = CATEGORIES.find(c=>c.zh===catZh);
-        if(cat){
-          // 更新記憶體
-          _restockData.forEach(p=>{ if(p.name===name) p.category=cat.id; });
-          // 持久化 pos_products
-          const prods=getProds(); let updP=false;
-          for(const [,p] of Object.entries(prods)){
-            if(p.name===name){ p.category=cat.id; updP=true; }
-          }
-          if(updP) localStorage.setItem('pos_products',JSON.stringify(prods));
-          // 持久化 pos_nobc_products
-          const nobcPs=getNobcProds(); let updN=false;
-          nobcPs.forEach(p=>{ if(p.name===name){ p.category=cat.id; updN=true; } });
-          if(updN) localStorage.setItem('pos_nobc_products',JSON.stringify(nobcPs));
-          catSet++;
-        }
+        if(cat){ catChanges.set(name, cat.id); catSet++; }
       }
     }
   }
 
+  /* 原本每一列都 parse + stringify 整份商品資料庫（O(n²)），改成最後只寫一次 */
+  if(catChanges.size){
+    _restockData.forEach(p=>{ if(catChanges.has(p.name)) p.category=catChanges.get(p.name); });
+    const prods=getProds(), nobcPs=getNobcProds();
+    Object.values(prods).forEach(p=>{ if(catChanges.has(p.name)) p.category=catChanges.get(p.name); });
+    nobcPs.forEach(p=>{ if(catChanges.has(p.name)) p.category=catChanges.get(p.name); });
+    saveStore('pos_products', prods);
+    saveStore('pos_nobc_products', nobcPs);
+  }
+  _saveQty();
   applyRestockFilter();
   showImportResult({matched, notFound, qtySet, catSet, notFoundList});
 }
@@ -2003,10 +2038,7 @@ function exportCSV(){
   const txList=getTx();if(!txList.length){showToast('無資料可匯出','err');return;}
   const rows=[['交易編號','日期時間','品項摘要','合計','來源']];
   txList.forEach(tx=>{const items=tx.items.map(i=>`${i.name}x${i.qty}`).join('; ');rows.push([tx.id,tx.date,items,tx.total,tx.source||'pos']);});
-  const csv=rows.map(r=>r.map(v=>`"${String(v??'').replace(/"/g,'""')}"`).join(',')).join('\r\n');
-  const a=document.createElement('a');
-  a.href=URL.createObjectURL(new Blob(['\uFEFF'+csv],{type:'text/csv;charset=utf-8'}));
-  a.download='transactions_all_'+fd(new Date()).replace(/-/g,'')+'.csv';a.click();URL.revokeObjectURL(a.href);
+  downloadCSV(rows,'transactions_all_'+fd(new Date()).replace(/-/g,'')+'.csv');
   showToast('已匯出全部交易 CSV','ok');
 }
 
@@ -2047,11 +2079,12 @@ function importReport(e){
       if(!rows.length||rows[0].length<4) throw new Error('格式錯誤');
       // 跳過標題列（交易編號, 日期時間, 品項摘要, 合計, 來源）
       const dataRows=rows.slice(1).filter(r=>r.length>=4&&r[0].trim());
-      const existing=getTx();const ids=new Set(existing.map(t=>t.id));let added=0;
+      const existing=[..._readStore('pos_transactions',[])];const ids=new Set(existing.map(t=>t&&t.id));let added=0,skipped=0;
       dataRows.forEach(r=>{
         const id=r[0].trim(),date=r[1].trim(),itemsSummary=r[2].trim();
         const total=parseFloat(r[3])||0,source=(r[4]||'pos').trim();
         if(!id||ids.has(id))return;
+        if(isNaN(Date.parse(date))){skipped++;return;}   // 日期無效會讓報表出現 NaN 分組
         // 解析品項摘要格式："商品名x2; 商品名2x5"
         const items=itemsSummary.split(';').map(s=>s.trim()).filter(Boolean).map(s=>{
           const m=s.match(/^(.+)x(\d+)$/);
@@ -2065,9 +2098,9 @@ function importReport(e){
         ids.add(id);added++;
       });
       existing.sort((a,b)=>new Date(a.date)-new Date(b.date));
-      localStorage.setItem('pos_transactions',JSON.stringify(existing));
+      saveStore('pos_transactions',existing);
       renderMonthly();renderWeekly();renderDaily();
-      showToast('已匯入 '+added+' 筆交易紀錄','ok');
+      showToast('已匯入 '+added+' 筆交易紀錄'+(skipped?`（略過 ${skipped} 筆日期無效）`:''),'ok');
     }catch{showToast('CSV 格式錯誤','err');}
     e.target.value='';
   };
@@ -2080,6 +2113,7 @@ function importReport(e){
 function clearAllData(){
   if(!confirm('確定清除所有銷售資料？此操作無法復原。'))return;
   localStorage.removeItem('pos_transactions');
+  _store.clear();
   renderOverview();renderMonthly();renderWeekly();renderDaily();
   showToast('已清除所有交易資料','ok');
 }
@@ -2122,13 +2156,24 @@ document.addEventListener('DOMContentLoaded', ()=>{
     else if(id==='transactions'){ renderMonthly(); renderWeekly(); renderDaily(); }
     else                         renderOverview();
   };
-  init(); // DOMContentLoaded fires when readyState is 'interactive', not 'complete'
-  document.addEventListener('report-data-ready', ()=>{
-    init();
-    showToast('資料已同步','ok');
-  }, {once:true});
-  // Fallback: render from localStorage after 2s if Firebase not ready
-  setTimeout(()=>{ if(!window._rptFbReady) init(); }, 2000);
+  // 支援 manifest shortcuts（#overview / #restock …）與重新整理後停留在原分頁
+  const openFromHash = ()=>{
+    const id  = location.hash.slice(1);
+    const tab = [...document.querySelectorAll('.nav-tab')].find(t=>t.dataset.page===id);
+    if(tab && !document.getElementById('page-'+id).classList.contains('active')) showPage(id, tab);
+  };
+  openFromHash();
+  window.addEventListener('hashchange', openFromHash);
+
+  init();   // 先用 localStorage 現有資料渲染，不等網路
+  /* ★ Firebase 模組可能比 DOMContentLoaded 先跑完而錯過事件；
+     若已完成同步，localStorage 已是最新，上面的 init() 已涵蓋，不必再等 */
+  if(!window._rptDataReady){
+    document.addEventListener('report-data-ready', ()=>{
+      init();
+      if(window._rptSyncOk) showToast('資料已同步','ok');   // 同步失敗時不再誤報成功
+    }, {once:true});
+  }
 });
 </script>
 </body>
