@@ -533,31 +533,35 @@ try { cfg = JSON.parse(localStorage.getItem(FB_CFG_KEY) || 'null'); } catch(e) {
 if (!cfg || !cfg.databaseURL) cfg = FB_DEFAULT;
 try {
   const { initializeApp } = await import("https://www.gstatic.com/firebasejs/12.13.0/firebase-app.js");
-  const { getDatabase, ref, get } = await import("https://www.gstatic.com/firebasejs/12.13.0/firebase-database.js");
+  const { getDatabase, ref, get, query, orderByKey, startAt } = await import("https://www.gstatic.com/firebasejs/12.13.0/firebase-database.js");
   const { getAuth, signInAnonymously } = await import("https://www.gstatic.com/firebasejs/12.13.0/firebase-auth.js");
   const app = initializeApp(cfg, 'report-app');
   const db  = getDatabase(app);
   // ★ 匿名登入（無畫面、無感）：搭配資料庫規則 auth != null
   await signInAnonymously(getAuth(app));
   window._rptFbReady   = true;
-  syncFromFirebase(db, ref, get);
+  syncFromFirebase(db, { ref, get, query, orderByKey, startAt });
 } catch(e) {
   console.warn('[REPORT Firebase]', e);
   window._rptFbReady = false;
+  await Promise.resolve(window._rptCacheReady).catch(()=>{});   // 離線：先確保本機快取已載入，畫面才有資料可顯示
   window._rptDataReady = true;
   document.dispatchEvent(new Event('report-data-ready'));
 }
 
-async function syncFromFirebase(db, ref, get) {
+// ★ REPORT 1.3.0：不再 get('pos') 整包下載（連同全部交易歷史）。
+//   商品只讀 pos/products、pos/nobc_products；交易改由 rptSyncTx() 增量同步（見主腳本 TRANSACTIONS 區塊）
+async function syncFromFirebase(db, fb) {
   let ok = false;
   try {
-    const snap = await get(ref(db, 'pos'));
-    if (snap.exists()) {
-      const d = snap.val();
-      if (d.products)       localStorage.setItem('pos_products',      JSON.stringify(d.products));
-      if (d.nobc_products)  localStorage.setItem('pos_nobc_products', JSON.stringify(d.nobc_products));
-      if (d.transactions)   localStorage.setItem('pos_transactions',  JSON.stringify(d.transactions));
-    }
+    await window._rptCacheReady;
+    const [pSnap, nSnap] = await Promise.all([
+      fb.get(fb.ref(db, 'pos/products')),
+      fb.get(fb.ref(db, 'pos/nobc_products')),
+    ]);
+    if (pSnap.exists()) localStorage.setItem('pos_products', JSON.stringify(pSnap.val()));
+    if (nSnap.exists()) { const v = nSnap.val(); localStorage.setItem('pos_nobc_products', JSON.stringify(Array.isArray(v) ? v : Object.values(v))); }
+    await window.rptSyncTx(db, fb);
     ok = true;
   } catch(e) { console.warn('[REPORT sync]', e); }
   window._rptSyncOk    = ok;
@@ -1025,14 +1029,143 @@ window.addEventListener('storage', e => { if(!e.key || e.key.startsWith('pos_'))
 
 function getProds(){ const v=_readStore('pos_products',{}); return v && typeof v==='object' && !Array.isArray(v) ? v : {}; }
 function getNobcProds(){ const v=_readStore('pos_nobc_products',[]); return Array.isArray(v) ? v : []; }
-/* 交易：丟掉日期無效的列，並保證 items 為陣列、total 為數字，
-   避免單筆壞資料讓整頁 render 中斷 */
+/* ══════════════════════════════
+   TRANSACTIONS — 雲端為主、增量同步（REPORT 1.3.0）
+   POS 1.2.19 起，雲端 pos/transactions 由「陣列」改為「單筆節點」：
+     pos/transactions/{UTC時間戳_交易id} = 交易
+   舊版 REPORT 用 Array.isArray(raw)?raw:[] 解析，遇到物件會整個變成 0 筆（報表全空）。
+   REPORT 需要「全部歷史」（每月報表、補貨日均、近 12 個月排行、匯出全部），所以這裡的做法是：
+     1. 本機用 IndexedDB 保存完整歷史（沒有 localStorage 5MB 上限；舊版約 1.5 萬筆就寫不進去）
+     2. 首次下載全部；之後每次只下載「上次同步時間往前 14 天」的增量（涵蓋離線裝置延遲上傳與 POS 近期刪除），
+        區間內以雲端為準（雲端已刪除的會一併移除），區間外沿用本機。舊版每次開啟都 get('pos') 下載全部歷史。
+     3. 雲端若仍是舊陣列結構（pos/meta/txSchema ≠ 2，POS 尚未升級）→ 自動退回完整下載，兩邊升級順序不拘。
+   ══════════════════════════════ */
+const TX_PATH = 'pos/transactions';
+const RPT_IDB_NAME = 'report-cache';
+const RPT_OVERLAP_MS = 14 * 86400000;     // 增量同步回溯天數
+const RPT_LOCAL_PREFIX = 'LOCAL|';        // 以「匯入 CSV」加入的紀錄：只存本機，不受雲端同步覆蓋
+const _txStore = new Map();               // 鍵 -> 交易（記憶體中的完整歷史）
+let _txMeta = {};                         // {lastSyncAt}
+let _rptIdb = null;
+
+/* 鍵值規則必須與 POS 完全一致（POS 升級舊陣列時用同一組規則產生鍵，才不會重複） */
+function txCompactTs(v){ const d=new Date(v); return isNaN(d) ? '00000000T000000000Z' : d.toISOString().replace(/[-:.]/g,''); }
+function txSafeId(id){ return String(id??'').replace(/[^A-Za-z0-9_\-]/g,'_').slice(0,60) || 'x'; }
+function txKeyOf(tx){ return txCompactTs(tx.date)+'_'+txSafeId(tx.id); }
+
+const _idbReq = r => new Promise((res,rej)=>{ r.onsuccess=()=>res(r.result); r.onerror=()=>rej(r.error); });
+function _rptIdbOpen(){
+  return new Promise((res,rej)=>{
+    const r = indexedDB.open(RPT_IDB_NAME, 1);
+    r.onupgradeneeded = ()=>{ const d=r.result; if(!d.objectStoreNames.contains('tx'))d.createObjectStore('tx'); if(!d.objectStoreNames.contains('meta'))d.createObjectStore('meta'); };
+    r.onsuccess = ()=>res(r.result);
+    r.onerror   = ()=>rej(r.error);
+    r.onblocked = ()=>rej(new Error('IndexedDB blocked'));
+  });
+}
+async function _rptIdbLoad(){
+  const t = _rptIdb.transaction(['tx','meta'],'readonly'), tx=t.objectStore('tx'), mt=t.objectStore('meta');
+  const [keys,vals,meta] = await Promise.all([_idbReq(tx.getAllKeys()), _idbReq(tx.getAll()), _idbReq(mt.get('meta'))]);
+  return {keys,vals,meta};
+}
+function _rptIdbWrite({del=[], put=[], clear=false, meta}){
+  return new Promise((res,rej)=>{
+    const t = _rptIdb.transaction(['tx','meta'],'readwrite'), tx=t.objectStore('tx'), mt=t.objectStore('meta');
+    if(clear){ tx.clear(); mt.clear(); }
+    del.forEach(k=>tx.delete(k));
+    put.forEach(([k,v])=>tx.put(v,k));
+    if(meta) mt.put(meta,'meta');
+    t.oncomplete = ()=>res();
+    t.onerror = t.onabort = ()=>rej(t.error || new Error('IndexedDB write aborted'));
+  });
+}
+async function _rptPersist(opts){
+  if(!_rptIdb) return false;
+  try{ await _rptIdbWrite(opts); return true; }
+  catch(e){ console.warn('[REPORT] 本機快取寫入失敗（下次開啟會重新下載）', e); return false; }
+}
+
+/* 啟動時載入本機快取（不需網路）。IndexedDB 不可用時退回純記憶體：功能完整，只是每次開啟都重新下載歷史 */
+async function _rptLoadCache(){
+  try{
+    _rptIdb = await _rptIdbOpen();
+    const {keys,vals,meta} = await _rptIdbLoad();
+    keys.forEach((k,i)=>_txStore.set(k,vals[i]));
+    _txMeta = meta || {};
+  }catch(e){
+    console.warn('[REPORT] IndexedDB 不可用，改用記憶體快取', e);
+    _rptIdb = null; _txMeta = {};
+  }
+  /* 舊版把整份歷史放在 localStorage.pos_transactions：首次改版、尚未完成雲端同步前先拿來顯示（離線也看得到），
+     雲端同步成功並寫入 IndexedDB 後再移除，順便釋放 localStorage 空間 */
+  if(_txStore.size===0){
+    try{
+      const legacy = JSON.parse(localStorage.getItem('pos_transactions')||'null');
+      if(Array.isArray(legacy)) legacy.forEach(t=>{ if(t && typeof t==='object' && !isNaN(Date.parse(t.date))) _txStore.set(txKeyOf(t), t); });
+    }catch(e){}
+  }
+  _store.delete('tx:norm');
+}
+window._rptCacheReady = _rptLoadCache();
+
+/* 雲端回傳（陣列 / 物件 / null）→ [[鍵, 交易], …]。數字鍵（舊陣列）以 txKeyOf() 重新計算，與 POS 升級後的鍵一致 */
+function rptEntriesOf(val){
+  const out = [];
+  if(!val || typeof val!=='object') return out;
+  const add = (k,t)=>{
+    if(!t || typeof t!=='object' || Array.isArray(t) || t.total==null || isNaN(Date.parse(t.date))) return;  // 殘缺節點略過
+    out.push([/^\d+$/.test(k) ? txKeyOf(t) : k, t]);
+  };
+  if(Array.isArray(val)) val.forEach((t,i)=>add(String(i),t)); else Object.entries(val).forEach(([k,t])=>add(k,t));
+  return out;
+}
+async function rptSyncTx(db, fb){
+  const t0 = Date.now();
+  const mark = await fb.get(fb.ref(db,'pos/meta/txSchema'));
+  const incremental = mark.val()===2 && !!_txMeta.lastSyncAt;
+  const startKey = incremental ? txCompactTs(_txMeta.lastSyncAt - RPT_OVERLAP_MS) : null;
+  const snap = incremental
+    ? await fb.get(fb.query(fb.ref(db,TX_PATH), fb.orderByKey(), fb.startAt(startKey)))
+    : await fb.get(fb.ref(db,TX_PATH));
+  const entries = rptEntriesOf(snap.val());
+  const cloud = new Map(entries), del = [];
+  // 完整下載卻一筆都沒有：維持舊版行為（雲端沒有交易時不清掉本機資料），避免空資料庫把既有歷史洗掉
+  const skipPrune = startKey===null && entries.length===0;
+  for(const k of _txStore.keys()){
+    if(skipPrune || k.startsWith(RPT_LOCAL_PREFIX)) continue;  // 本機匯入的紀錄不動
+    if((startKey===null || k>=startKey) && !cloud.has(k)) del.push(k);   // 同步區間內、雲端已不存在 → 移除
+  }
+  del.forEach(k=>_txStore.delete(k));
+  entries.forEach(([k,t])=>_txStore.set(k,t));
+  _txMeta = {lastSyncAt: t0};
+  _store.delete('tx:norm');
+  const saved = await _rptPersist({del, put:entries, meta:_txMeta});
+  if(saved){ try{ localStorage.removeItem('pos_transactions'); }catch(e){} }
+  if(!saved) _txMeta = {};                                       // 沒存成功就不要記住同步點，下次重新完整下載
+  return {incremental, downloaded: entries.length, removed: del.length};
+}
+function rptAddLocalTx(list){
+  const put = [];
+  list.forEach(t=>{ const k = RPT_LOCAL_PREFIX+txKeyOf(t); _txStore.set(k,t); put.push([k,t]); });
+  _store.delete('tx:norm');
+  return _rptPersist({put});
+}
+async function rptClearTx(){
+  _txStore.clear(); _txMeta = {}; _store.delete('tx:norm');
+  try{ localStorage.removeItem('pos_transactions'); }catch(e){}
+  await _rptPersist({clear:true});
+}
+
+/* 交易：丟掉日期無效的列，並保證 items 為陣列、total 為數字，避免單筆壞資料讓整頁 render 中斷。依時間由舊到新排序 */
 function getTx(){
   if(!_store.has('tx:norm')){
-    const raw = _readStore('pos_transactions',[]);
-    _store.set('tx:norm', (Array.isArray(raw)?raw:[])
-      .filter(t => t && !isNaN(Date.parse(t.date)))
-      .map(t => ({...t, total:+t.total||0, items:Array.isArray(t.items)?t.items:[]})));
+    const arr = [];
+    for(const t of _txStore.values()){
+      if(!t || isNaN(Date.parse(t.date))) continue;
+      arr.push({...t, total:+t.total||0, items:Array.isArray(t.items)?t.items:[]});
+    }
+    arr.sort((a,b)=>Date.parse(a.date)-Date.parse(b.date));
+    _store.set('tx:norm', arr);
   }
   return _store.get('tx:norm');
 }
@@ -2073,13 +2206,13 @@ function parseCSV(text){
 function importReport(e){
   const file=e.target.files[0];if(!file)return;
   const reader=new FileReader();
-  reader.onload=ev=>{
+  reader.onload=async ev=>{
     try{
       const rows=parseCSV(ev.target.result);
       if(!rows.length||rows[0].length<4) throw new Error('格式錯誤');
       // 跳過標題列（交易編號, 日期時間, 品項摘要, 合計, 來源）
       const dataRows=rows.slice(1).filter(r=>r.length>=4&&r[0].trim());
-      const existing=[..._readStore('pos_transactions',[])];const ids=new Set(existing.map(t=>t&&t.id));let added=0,skipped=0;
+      const ids=new Set(getTx().map(t=>t&&t.id));let added=0,skipped=0;const fresh=[];
       dataRows.forEach(r=>{
         const id=r[0].trim(),date=r[1].trim(),itemsSummary=r[2].trim();
         const total=parseFloat(r[3])||0,source=(r[4]||'pos').trim();
@@ -2094,11 +2227,12 @@ function importReport(e){
         // 按數量比例分配合計至各品項單價
         const totalQty=items.reduce((s,i)=>s+i.qty,0);
         if(totalQty>0) items.forEach(i=>{i.price=total/totalQty;});
-        existing.push({id,date,items,total,source});
+        fresh.push({id,date,items,total,source});
         ids.add(id);added++;
       });
-      existing.sort((a,b)=>new Date(a.date)-new Date(b.date));
-      saveStore('pos_transactions',existing);
+      // ★ REPORT 1.3.0：匯入的紀錄存在本機 IndexedDB（LOCAL| 前綴），不會被下次雲端同步覆蓋，也不會上傳雲端。
+      //   舊版直接改 localStorage，下次開啟時會被整包雲端資料覆蓋而消失。
+      await rptAddLocalTx(fresh);
       renderMonthly();renderWeekly();renderDaily();
       showToast('已匯入 '+added+' 筆交易紀錄'+(skipped?`（略過 ${skipped} 筆日期無效）`:''),'ok');
     }catch{showToast('CSV 格式錯誤','err');}
@@ -2110,12 +2244,11 @@ function importReport(e){
 /* ══════════════════════════════════════════
    清除所有交易紀錄
    ══════════════════════════════════════════ */
-function clearAllData(){
-  if(!confirm('確定清除所有銷售資料？此操作無法復原。'))return;
-  localStorage.removeItem('pos_transactions');
-  _store.clear();
+async function clearAllData(){
+  if(!confirm('確定清除本機的銷售資料快取？\n（雲端資料不受影響；本機匯入的 CSV 紀錄會一併清除，下次開啟會自動重新從雲端同步。）'))return;
+  await rptClearTx();
   renderOverview();renderMonthly();renderWeekly();renderDaily();
-  showToast('已清除所有交易資料','ok');
+  showToast('已清除本機交易快取','ok');
 }
 
 /* ══════════════════════════════════════════
@@ -2165,7 +2298,7 @@ document.addEventListener('DOMContentLoaded', ()=>{
   openFromHash();
   window.addEventListener('hashchange', openFromHash);
 
-  init();   // 先用 localStorage 現有資料渲染，不等網路
+  Promise.resolve(window._rptCacheReady).then(init, init);   // 先用本機快取（IndexedDB）渲染，不等網路
   /* ★ Firebase 模組可能比 DOMContentLoaded 先跑完而錯過事件；
      若已完成同步，localStorage 已是最新，上面的 init() 已涵蓋，不必再等 */
   if(!window._rptDataReady){
