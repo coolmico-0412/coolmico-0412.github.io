@@ -1,9 +1,13 @@
 /* ══════════════════════════════════════════
-   POS Service Worker  v1.2.18
+   POS Service Worker  v1.2.19
    HTML  → Network First（永遠取最新版）
    SDK   → Cache First（省流量）
    Fonts → Stale While Revalidate
    ──────────────────────────────────────────
+   v1.2.19（交易同步架構重構，SW 本身無邏輯變動，僅提升版號以促使已安裝的 PWA 儘快取得更新後的 POS.html）
+     ★ 部署注意：新版把雲端 pos/transactions 由「陣列」改為「單筆節點」，第一台連線的新版裝置會自動一次性升級
+       （冪等，詳見 POS.html CHANGELOG v1.2.19）。請讓所有收銀裝置盡快更新；仍在執行 ≤1.2.18 的裝置若再次整包覆寫
+       pos/transactions，會洗掉新結構。
    v1.2.18（程式碼健檢第二輪；本檔實質變動，其餘見 POS.html CHANGELOG v1.2.18）
      1. [Bug] 非 GET 請求（Firebase Auth 登入、ImgBB 收據上傳等 POST）原本也走
         e.respondWith(fetch(request))，白白經過 SW 一手；改為直接 return，
@@ -114,7 +118,7 @@
    ★ 維護人員注意：每次修改請將版本最後數字 +1，
      並在 CHANGELOG 補充說明異動內容。
    ══════════════════════════════════════════ */
-const VER          = 'pos-v1.2.18';
+const VER          = 'pos-v1.2.19';
 const STATIC_CACHE = `pos-static-${VER}`;
 const FONT_CACHE   = `pos-fonts-${VER}`;
 const ALL_CACHES   = [STATIC_CACHE, FONT_CACHE];

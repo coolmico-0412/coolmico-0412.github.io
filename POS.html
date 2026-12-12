@@ -636,7 +636,7 @@ body.pwa-offline .pwa-update-bar.show {
 
   try {
     const { initializeApp } = await import("https://www.gstatic.com/firebasejs/12.13.0/firebase-app.js");
-    const { getDatabase, ref, set, get, onValue, off } = await import("https://www.gstatic.com/firebasejs/12.13.0/firebase-database.js");
+    const { getDatabase, ref, set, get, onValue, off, update, query, orderByKey, startAt, endAt } = await import("https://www.gstatic.com/firebasejs/12.13.0/firebase-database.js");
     const { getAuth, signInAnonymously } = await import("https://www.gstatic.com/firebasejs/12.13.0/firebase-auth.js");
 
     const app = initializeApp(cfg, 'pos-app');
@@ -651,6 +651,10 @@ body.pwa-offline .pwa-update-bar.show {
     window._fbGet     = (path) => get(ref(db, path));
     window._fbOnValue = (path, cb, errCb) => onValue(ref(db, path), cb, errCb);
     window._fbOff     = (refObj) => off(refObj);
+    // ★ v1.2.19：多路徑原子更新 + 以鍵值範圍查詢（交易視窗訂閱 / 依期間讀取歷史）
+    window._fbUpdate      = (path, obj) => update(ref(db, path), obj);
+    window._fbOnKeyFrom   = (path, startKey, cb, errCb) => onValue(query(ref(db, path), orderByKey(), startAt(startKey)), cb, errCb);
+    window._fbGetKeyRange = (path, startKey, endKey) => get(query(ref(db, path), orderByKey(), startAt(startKey), endAt(endKey)));
     window._fbReady   = true;
     document.dispatchEvent(new Event('firebase-ready'));
   } catch(e) {
@@ -1288,7 +1292,7 @@ async function _loadFromFile(){
     if(data.products)     localStorage.setItem('pos_products',      JSON.stringify(data.products));
     if(data.product_order)localStorage.setItem(PROD_ORDER_KEY,       JSON.stringify(Array.isArray(data.product_order)?data.product_order:Object.values(data.product_order)));
     if(data.nobc_products)localStorage.setItem('pos_nobc_products', JSON.stringify(data.nobc_products));
-    if(data.transactions) localStorage.setItem('pos_transactions',  JSON.stringify(data.transactions));
+    txImportWindow(data.transactions);
   }catch(e){setFileStatus('error','⚠ 讀取失敗');}
 }
 function _scheduleSave(){
@@ -1373,7 +1377,7 @@ async function pickDataFile(){
         if(existing.products)     localStorage.setItem('pos_products',      JSON.stringify(existing.products));
         if(existing.product_order)localStorage.setItem(PROD_ORDER_KEY,       JSON.stringify(Array.isArray(existing.product_order)?existing.product_order:Object.values(existing.product_order)));
         if(existing.nobc_products)localStorage.setItem('pos_nobc_products', JSON.stringify(existing.nobc_products));
-        if(existing.transactions) localStorage.setItem('pos_transactions',  JSON.stringify(existing.transactions));
+        txImportWindow(existing.transactions);
         setFileStatus('linked','✓ '+_fileHandle.name);
         showToast('已載入現有資料：'+_fileHandle.name,'ok');
       }else{
@@ -1437,11 +1441,225 @@ function saveNobcProds(a){
   _scheduleSave();fbScheduleSave('nobc_products');
   return true;
 }
-function getTx(){try{return JSON.parse(localStorage.getItem('pos_transactions')||'[]');}catch(e){return[];}}
-function saveTx(a){
-  if(!lsSet('pos_transactions',JSON.stringify(a)))return false;
-  _scheduleSave();fbScheduleSave('transactions');
-  return true;
+// ═══ 交易資料層（雲端為主）═══
+// 設計重點（v1.2.19）：
+//  1. 雲端 pos/transactions/{時間排序鍵} 每筆交易一個獨立節點。結帳只上傳「這一筆」(約 350 bytes)，
+//     不再把整個歷史陣列覆寫上去（舊版每次結帳上傳量 = 全部歷史，營業越久越大，且多台同時結帳會互相蓋掉）。
+//  2. 本機只保留「昨天 + 本週」視窗（txWindowStart），更早的歷史留在雲端。localStorage 用量不再隨營業時間成長
+//     （舊版約 1.5 萬筆就會寫滿 5MB 配額）。畫面本來就只顯示本週，行為不變。
+//  3. 所有異動先進「待上傳佇列」(outbox，localStorage)，收到雲端確認才移除：離線、斷線、關掉頁面、
+//     SW 更新重載都不會遺失銷售；恢復連線後自動補送。
+//  4. 雲端只訂閱同一個視窗 (orderByKey().startAt)。每次收到快照，畫面 = 雲端視窗 ∪ 待上傳佇列。
+//     因此：他機刪除的交易會自動從本機消失（不留幽靈資料），也不會被本機把已刪資料寫回雲端。
+//  5. 鍵值 = UTC 時間戳 + '_' + 交易 id。依鍵排序即依時間排序，不需要在 Firebase 規則設定 .indexOn。
+let _fbInit=false;      // SDK 已就緒（module 載入且匿名登入完成）
+let _fbOnline=false;    // 目前是否與 RTDB 連線（由 .info/connected 常駐監看）
+const TX_PATH='pos/transactions', TX_CACHE_KEY='pos_tx_cache', TX_OUTBOX_KEY='pos_tx_outbox',
+      TX_LEGACY_KEY='pos_transactions', TX_SCHEMA_KEY='pos_tx_schema2';
+let TX_SEND_TIMEOUT=30000;
+let _txMap=new Map();    // 鍵 -> 交易（畫面用的合併檢視）
+let _txOutbox={};        // 鍵 -> {n, t:'put'|'del'|'patch', tx?, f?, fail?}
+let _txSeq=0, _txInited=false, _txReady=false, _txFlushing=false, _txFlushAgain=false;
+let _txFlushTimer=null,_txRetryTimer=null,_txCacheTimer=null,_txRenderTimer=null,_txUnsub=null,_txListenKey='';
+
+// 本機視窗起點：本週一 00:00 再往前 1 天（週一時「昨日」落在上週日，統計卡片需要）
+function txWindowStart(){
+  const n=new Date();n.setHours(0,0,0,0);
+  n.setDate(n.getDate()+(n.getDay()===0?-6:1-n.getDay())-1);
+  return n;
+}
+function txCompactTs(v){const d=new Date(v);return isNaN(d)?'00000000T000000000Z':d.toISOString().replace(/[-:.]/g,'');}
+function txSafeId(id){return String(id??'').replace(/[^A-Za-z0-9_\-]/g,'_').slice(0,60)||'x';}
+function txKeyOf(tx){return txCompactTs(tx.date)+'_'+txSafeId(tx.id);}
+// 殘缺節點（缺 date / total，例如對「已被他機刪除」的交易補寫 receiptUrl 產生的孤兒欄位）一律忽略
+function txNormalize(v,key){
+  if(!v||typeof v!=='object'||Array.isArray(v)||v.total==null||isNaN(new Date(v.date)))return null;
+  return v.id!=null?v:{...v,id:String(key)};
+}
+function _txApplyOutbox(map){
+  for(const [k,op] of Object.entries(_txOutbox)){
+    if(op.t==='put')map.set(k,op.tx);
+    else if(op.t==='del')map.delete(k);
+    else{const cur=map.get(k);if(cur)map.set(k,{...cur,...op.f});}
+  }
+}
+function _txPersistOutbox(){return lsSet(TX_OUTBOX_KEY,JSON.stringify(_txOutbox));}
+function _txPersistCache(){ // 只是快取（雲端才是來源），寫入失敗不打擾收銀員
+  clearTimeout(_txCacheTimer);
+  const minT=txWindowStart().getTime(),arr=[];
+  for(const [k,t] of _txMap)if(_txOutbox[k]||new Date(t.date).getTime()>=minT)arr.push(t);
+  try{localStorage.setItem(TX_CACHE_KEY,JSON.stringify(arr));}catch(e){console.warn('[POS] tx cache not persisted',e);}
+}
+function _txInitLocal(){
+  if(_txInited)return;_txInited=true;
+  try{const o=JSON.parse(localStorage.getItem(TX_OUTBOX_KEY)||'{}');if(o&&typeof o==='object'&&!Array.isArray(o))_txOutbox=o;}catch(e){}
+  for(const op of Object.values(_txOutbox)){delete op.fail;_txSeq=Math.max(_txSeq,op.n||0);} // 每次啟動重新嘗試曾失敗的項目
+  const map=new Map();
+  try{const a=JSON.parse(localStorage.getItem(TX_CACHE_KEY)||'[]');
+    if(Array.isArray(a))a.forEach(t=>{const n=txNormalize(t,t&&t.id);if(n)map.set(txKeyOf(n),n);});}catch(e){}
+  // 舊版（≤1.2.18）把「全部」交易放在 pos_transactions：一次性搬進新結構。
+  // 只搬視窗內的：舊版每次啟動都以雲端覆蓋本機，所以本機獨有的資料只可能是上一個工作階段尚未上傳的近期銷售；
+  // 更早的歷史已在雲端，不需要（也不應該）再灌回去，以免把他機已刪除的交易復活。
+  const legacyRaw=localStorage.getItem(TX_LEGACY_KEY);
+  if(legacyRaw!==null){
+    let legacy=[];try{const a=JSON.parse(legacyRaw);if(Array.isArray(a))legacy=a;}catch(e){}
+    const minT=txWindowStart().getTime();
+    for(const t of legacy){
+      const n=txNormalize(t,t&&t.id);if(!n||new Date(n.date).getTime()<minT)continue;
+      const k=txKeyOf(n);if(!_txOutbox[k])_txOutbox[k]={n:++_txSeq,t:'put',tx:n};
+    }
+    if(_txPersistOutbox()){try{localStorage.removeItem(TX_LEGACY_KEY);}catch(e){}}
+  }
+  _txApplyOutbox(map);
+  _txMap=map;
+  _txPersistCache();
+}
+function getTx(){_txInitLocal();return [..._txMap.values()];}
+function _txFind(id){for(const [k,t] of _txMap)if(String(t.id)===String(id))return [k,t];return null;}
+function _txAfterChange(flush=true){
+  clearTimeout(_txCacheTimer);_txCacheTimer=setTimeout(_txPersistCache,400);
+  clearTimeout(_txRenderTimer);_txRenderTimer=setTimeout(()=>{renderStats();renderRecentTx();},40);
+  _scheduleSave();updateSyncBadge();
+  if(flush)txFlushSoon();
+}
+function txFlushSoon(){clearTimeout(_txFlushTimer);_txFlushTimer=setTimeout(txFlush,120);}
+
+// 新增 / 覆寫（以鍵值冪等）；回傳 false 代表本機待上傳佇列寫入失敗（儲存空間滿），呼叫端必須中止
+function txPutMany(list){
+  _txInitLocal();
+  const ops=[];
+  for(const raw of list){const n=txNormalize(JSON.parse(JSON.stringify(raw)),raw&&raw.id);if(n)ops.push([txKeyOf(n),n]);}
+  if(!ops.length)return true;
+  const prev={};
+  for(const [k,t] of ops){prev[k]=_txOutbox[k];_txOutbox[k]={n:++_txSeq,t:'put',tx:t};}
+  if(!_txPersistOutbox()){for(const [k] of ops){if(prev[k])_txOutbox[k]=prev[k];else delete _txOutbox[k];}return false;}
+  for(const [k,t] of ops)_txMap.set(k,t);
+  _txAfterChange();return true;
+}
+function txPut(tx){return txPutMany([tx]);}
+function txDelete(id){
+  _txInitLocal();const f=_txFind(id);if(!f)return false;const k=f[0],prev=_txOutbox[k];
+  _txOutbox[k]={n:++_txSeq,t:'del'};
+  if(!_txPersistOutbox()){if(prev)_txOutbox[k]=prev;else delete _txOutbox[k];return false;}
+  _txMap.delete(k);_txAfterChange();return true;
+}
+// 只改部分欄位（例如補上 receiptUrl）。交易已不存在時回傳 false，不會替已刪除的交易補寫出殘缺節點
+function txPatch(id,fields){
+  _txInitLocal();const f=_txFind(id);if(!f)return false;const [k,t]=f,prev=_txOutbox[k];
+  let op;
+  if(prev&&prev.t==='del')return false;
+  if(prev&&prev.t==='put')op={n:++_txSeq,t:'put',tx:{...prev.tx,...fields}};
+  else if(prev&&prev.t==='patch')op={n:++_txSeq,t:'patch',f:{...prev.f,...fields}};
+  else op={n:++_txSeq,t:'patch',f:{...fields}};
+  _txOutbox[k]=op;
+  if(!_txPersistOutbox()){if(prev)_txOutbox[k]=prev;else delete _txOutbox[k];return false;}
+  _txMap.set(k,{...t,...fields});_txAfterChange();return true;
+}
+// 從資料檔還原：只取視窗內的交易（更早的歷史以雲端為準）
+function txImportWindow(arr){
+  if(!Array.isArray(arr))return;
+  const minT=txWindowStart().getTime();
+  txPutMany(arr.filter(t=>t&&new Date(t.date).getTime()>=minT));
+}
+
+// ── 上傳待上傳佇列（單一飛行、分批 200 筆、冪等）──
+function _txSend(chunk){
+  const upd={};
+  for(const [k,op] of chunk){
+    if(op.t==='put')upd[k]=op.tx;
+    else if(op.t==='del')upd[k]=null;
+    else for(const [f,v] of Object.entries(op.f))upd[k+'/'+f]=v;
+  }
+  const timeout=new Promise((_,rej)=>setTimeout(()=>rej(Object.assign(new Error('timeout'),{code:'tx-timeout'})),TX_SEND_TIMEOUT));
+  return Promise.race([window._fbUpdate(TX_PATH,upd),timeout]).then(()=>{
+    for(const [k,op] of chunk)if(_txOutbox[k]&&_txOutbox[k].n===op.n)delete _txOutbox[k]; // 只移除「確認送出的那一版」
+    _txPersistOutbox();
+  });
+}
+function _txMarkFail([k,op],e){
+  console.warn('[POS] 交易上傳失敗',k,e&&e.message);
+  if(_txOutbox[k]&&_txOutbox[k].n===op.n){_txOutbox[k].fail=(_txOutbox[k].fail||0)+1;_txPersistOutbox();}
+}
+async function txFlush(){
+  if(!_txReady||!_fbOnline||!window._fbUpdate)return;
+  if(_txFlushing){_txFlushAgain=true;return;}
+  const entries=Object.entries(_txOutbox).filter(([,op])=>(op.fail||0)<3); // 失敗 3 次的先隔離，不阻擋其他筆
+  if(!entries.length){updateSyncBadge();return;}
+  _txFlushing=true;let retry=false;
+  try{
+    for(let i=0;i<entries.length&&!retry;i+=200){
+      const chunk=entries.slice(i,i+200);
+      try{await _txSend(chunk);}
+      catch(e){
+        if(e&&e.code==='tx-timeout'){retry=true;break;}
+        if(chunk.length===1){_txMarkFail(chunk[0],e);retry=true;continue;}
+        // 整批被拒（例如其中一筆資料不合規則）：逐筆重送，找出是哪一筆，其餘照常上傳
+        for(const one of chunk){
+          try{await _txSend([one]);}
+          catch(e2){if(e2&&e2.code==='tx-timeout'){retry=true;break;}_txMarkFail(one,e2);retry=true;}
+        }
+      }
+    }
+  }finally{
+    _txFlushing=false;updateSyncBadge();
+    if(retry){clearTimeout(_txRetryTimer);_txRetryTimer=setTimeout(txFlush,20000);}
+    if(_txFlushAgain){_txFlushAgain=false;txFlushSoon();}
+  }
+}
+
+// ── 訂閱雲端視窗 ──
+function onTxSnapshot(val){
+  const minT=txWindowStart().getTime(),next=new Map();
+  if(val&&typeof val==='object'){
+    for(const [k,v] of Object.entries(val)){
+      const t=txNormalize(v,k);
+      if(t&&new Date(t.date).getTime()>=minT)next.set(k,t);
+    }
+  }
+  _txApplyOutbox(next); // 疊上尚未上傳的本機異動
+  _txMap=next;_txAfterChange(false);
+}
+function txListen(){
+  if(!window._fbOnKeyFrom)return;
+  const startKey=txCompactTs(txWindowStart().toISOString());
+  if(_txUnsub&&_txListenKey===startKey)return; // 視窗起點沒變（同一天）就不重訂閱；跨日/跨週才換
+  if(_txUnsub){try{_txUnsub();}catch(e){}}
+  _txListenKey=startKey;
+  _txUnsub=window._fbOnKeyFrom(TX_PATH,startKey,snap=>onTxSnapshot(snap.val()),err=>console.warn('[POS] tx listen:',err));
+}
+// 一次性升級：把舊版「陣列」(0,1,2…) 轉成「單筆節點」。可重複執行（冪等），多台同時跑也不會出錯。
+async function txMigrateLegacy(){
+  if(localStorage.getItem(TX_SCHEMA_KEY)==='1')return;
+  const mark=await window._fbGet('pos/meta/txSchema');
+  if(!(mark&&mark.val()===2)){
+    const snap=await window._fbGet(TX_PATH),val=snap&&snap.val();
+    if(val&&typeof val==='object'){
+      const legacy=Object.entries(val).filter(([k])=>/^\d+$/.test(k));
+      for(let i=0;i<legacy.length;i+=400){
+        const upd={};
+        for(const [k,v] of legacy.slice(i,i+400)){upd[k]=null;const t=txNormalize(v,k);if(t)upd[txKeyOf(t)]=t;}
+        await window._fbUpdate(TX_PATH,upd);
+      }
+    }
+    await window._fbSet('pos/meta/txSchema',2);
+  }
+  try{localStorage.setItem(TX_SCHEMA_KEY,'1');}catch(e){}
+}
+// 依需求讀取雲端歷史（匯出 / 報表用）：只下載指定期間，不會拉整份歷史
+async function fbFetchTxRange(from,to){
+  if(!window._fbGetKeyRange)throw new Error('Firebase 未就緒');
+  const snap=await window._fbGetKeyRange(TX_PATH,txCompactTs(from),txCompactTs(to)+'\uf8ff');
+  const val=snap&&snap.val(),out=[];
+  if(val&&typeof val==='object')for(const [k,v] of Object.entries(val)){const t=txNormalize(v,k);if(t)out.push(t);}
+  return out.sort((a,b)=>new Date(a.date)-new Date(b.date));
+}
+// 狀態徽章：離線 / 待上傳筆數 / 已同步
+function updateSyncBadge(){
+  if(!_fbInit)return;
+  const n=Object.keys(_txOutbox).length;
+  if(!_fbOnline)setFbStatus('error',n?'📴 離線・'+n+' 筆待上傳':'📴 離線');
+  else if(n)setFbStatus('connecting','☁ 同步中・'+n+' 筆待上傳');
+  else setFbStatus('connected','☁ Firebase 已連線');
 }
 
 // ═══ 全域狀態 ═══
@@ -2127,9 +2345,8 @@ async function confirmCheckout(){
       creditFee:fee,
       total:sub+fee,
     };
-    const txList=getTx();txList.push(tx);
     // ★ 儲存失敗（儲存空間已滿等）時保留購物車、不重設狀態，讓收銀員知道這筆沒存到
-    if(!saveTx(txList))return;
+    if(!txPut(tx))return;
 
     // ── 清除「已結帳」的品項（只扣除快照內的數量，截圖期間新掃入的商品予以保留）──
     for(const s of items){
@@ -2151,9 +2368,7 @@ async function confirmCheckout(){
       _pendingUploads++;
       uploadReceiptToImgbb(receiptDataUrl, tx.id).then(url=>{
         if(url){
-          const latest = getTx();
-          const idx = latest.findIndex(t=>t.id===tx.id);
-          if(idx>-1){ latest[idx].receiptUrl = url; saveTx(latest); }
+          txPatch(tx.id,{receiptUrl:url}); // 只補這一個欄位（交易若已被刪除則不動作）
         } else {
           showToast('อัปโหลดใบเสร็จไม่สำเร็จ / 收據上傳失敗','err');
         }
@@ -2204,9 +2419,16 @@ function applyEditMode(){
 // ★ v1.2.18：原本 DOMContentLoaded 監聽 + readyState 快速路徑各寫一份（兩處清單需同步維護）。
 //   合併為單一 _initApp()；heldCarts 的 let 宣告也移到「全域狀態」區，避免快速路徑觸發時踩到暫時性死區（TDZ）。
 function _initApp(){
+  _txInitLocal();
   applyEditMode();
   _loadHeldCarts();
   _loadCartDraft();
+  // 螢幕關閉 / 切到背景前立即把交易快取寫入；回到前景時若已跨日（視窗起點改變）就重新訂閱，並補送待上傳佇列
+  document.addEventListener('visibilitychange',()=>{
+    if(document.visibilityState==='hidden')_txPersistCache();
+    else if(_txReady){txListen();txFlushSoon();}
+  });
+  window.addEventListener('pagehide',_txPersistCache);
 }
 if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',_initApp);
 else _initApp();
@@ -2521,16 +2743,9 @@ function clearAllProducts(){
   //   導致「清空」後商品又自己長回來（並被同步回雲端）。改寫入空容器。
   lsSet('pos_products','{}');lsSet('pos_nobc_products','[]');lsSet(PROD_ORDER_KEY,'[]');
   _scheduleSave();
-  // ★ Fix: 同步清空 Firebase，防止重新載入或其他裝置將資料還原
-  if(window._fbSet){
-    Promise.all([
-      window._fbSet('pos/products', {}),
-      window._fbSet('pos/nobc_products', []),
-      window._fbSet('pos/product_order', []),
-      window._fbSet('shop/products', {}),
-      window._fbSet('shop/nobc_products', []),
-    ]).catch(e=>console.warn('[POS] clearAllProducts Firebase fail:',e));
-  }
+  // ★ Fix: 同步清空 Firebase，防止重新載入或其他裝置將資料還原。
+  //   v1.2.19：改走差異同步（本機已空 → 上傳「全部刪除」），離線時也會在恢復連線後補送
+  fbScheduleSave('products');fbScheduleSave('nobc_products');fbScheduleSave('product_order');
   renderProdGrid();showToast('已清空所有商品資料','ok');
 }
 
@@ -2643,14 +2858,9 @@ function confirmDeleteTx(txId){
   openModal('m-delete-tx');
 }
 function deleteTx(txId){
-  let txList=getTx();
-  const before=txList.length;
-  txList=txList.filter(t=>t.id!==txId);
-  if(txList.length===before){showToast('找不到此筆交易','err');closeModal('m-delete-tx');return;}
-  saveTx(txList);
-  if(window._fbSet){
-    window._fbSet('pos/transactions', txList).catch(function(e){console.warn('[POS] deleteTx Firebase fail:',e);});
-  }
+  // ★ v1.2.19：只刪除「這一筆」節點（雲端與本機待上傳佇列同步處理），不再整包覆寫陣列；
+  //   已刪除的資料不會被其他裝置的舊快取「復活」，離線刪除也會在恢復連線後補送
+  if(!txDelete(txId)){showToast('找不到此筆交易','err');closeModal('m-delete-tx');return;}
   closeModal('m-delete-tx');
   renderStats();
   renderRecentTx();
@@ -2716,10 +2926,14 @@ function openTxDetail(txId){
 }
 
 
-function exportCSV(){
-  const txList=getTx();if(!txList.length){showToast('無資料可匯出','err');return;}
+// 本機只保留近期交易；有指定期間且已連線時改從雲端讀取該期間（只下載該期間）
+async function exportCSV(from,to){
+  let txList;
+  try{txList=(from&&to&&_fbOnline)?await fbFetchTxRange(from,to):getTx();}
+  catch(e){showToast('讀取雲端失敗，改匯出本機資料','err');txList=getTx();}
+  if(!txList.length){showToast('無資料可匯出','err');return;}
   const rows=[['交易編號','日期時間','品項摘要','合計']];
-  txList.forEach(tx=>{const items=tx.items.map(i=>`${i.name}x${i.qty}`).join('; ');rows.push([tx.id,tx.date,items,tx.total]);});
+  txList.forEach(tx=>{const items=safeArray(tx.items).map(i=>`${i?.name}x${i?.qty}`).join('; ');rows.push([tx.id,tx.date,items,tx.total]);});
   const csv=rows.map(r=>r.map(v=>`"${String(v).replace(/"/g,'""')}"`).join(',')).join('\r\n');
   downloadFile('\uFEFF'+csv,'transactions_'+dateStamp()+'.csv','text/csv;charset=utf-8');
   showToast('已匯出 CSV 報表','ok');
@@ -2730,11 +2944,10 @@ function importReport(e){
   reader.onload=ev=>{
     try{
       const data=JSON.parse(ev.target.result);if(!Array.isArray(data))throw 0;
-      const existing=getTx();const ids=new Set(existing.map(t=>t.id));let added=0;
-      data.forEach(tx=>{if(!ids.has(tx.id)){existing.push(tx);added++;}});
-      existing.sort((a,b)=>new Date(a.date)-new Date(b.date));
-      saveTx(existing);renderStats();renderRecentTx();
-      showToast('已匯入 '+added+' 筆交易紀錄','ok');
+      // 以「時間戳 + id」為鍵冪等寫入：重複匯入同一份檔案不會產生重複交易
+      if(!txPutMany(data))return;
+      renderStats();renderRecentTx();
+      showToast('已匯入 '+data.length+' 筆交易紀錄','ok');
     }catch{showToast('檔案格式錯誤','err');}
     e.target.value='';
   };
@@ -2742,11 +2955,13 @@ function importReport(e){
 }
 function clearAllData(){
   if(!confirm('確定清除所有銷售資料？此操作無法復原。'))return;
-  localStorage.removeItem('pos_transactions');
+  _txInitLocal();
+  _txOutbox={};_txMap=new Map();
+  try{[TX_OUTBOX_KEY,TX_CACHE_KEY,TX_LEGACY_KEY].forEach(k=>localStorage.removeItem(k));}catch(e){}
   // ★ Fix: 同步清空 Firebase pos/ 與 shop/ 交易紀錄，防止其他裝置將資料還原
   if(window._fbSet){
     Promise.all([
-      window._fbSet('pos/transactions', []),
+      window._fbSet(TX_PATH, null),
       window._fbSet('shop/transactions', []),
     ]).catch(e=>console.warn('[POS] clearAllData Firebase fail:',e));
   }
@@ -3289,6 +3504,28 @@ function renderHoldBar(){
 // ══════════════════════════════════════════════════════════
 // 版本更新紀錄 CHANGELOG
 // ──────────────────────────────────────────────────────────
+// v1.2.19（同步架構重構：雲端為主、容量不再隨營業時間成長；詳見各處 ★ v1.2.19 註解）
+//   [Architecture]
+//   1. 交易改為「每筆一個雲端節點」pos/transactions/{UTC時間戳_交易id}：結帳只上傳該筆（約 350 bytes），
+//      舊版每次結帳整包覆寫全部歷史（營業 9 個月約 1.7MB～），且多台同時結帳會互相蓋掉。
+//   2. 本機只保留「昨天＋本週」視窗，雲端訂閱同一視窗（orderByKey().startAt，不需 .indexOn）。
+//      localStorage 不再隨營業時間成長（舊版約 1.5 萬筆就寫滿 5MB）；歷史改由 fbFetchTxRange() 依期間讀取。
+//   3. 待上傳佇列（localStorage pos_tx_outbox）：先記錄、收到雲端確認才移除。離線、斷線、關頁面、SW 更新重載
+//      都不會遺失銷售；舊版啟動時用雲端覆蓋本機，離線期間的銷售會被直接洗掉。
+//   4. 畫面 = 雲端視窗 ∪ 待上傳佇列：他機刪除的交易自動消失、已刪資料不會被舊快取寫回雲端（舊版整包覆寫會讓
+//      刪除的交易復活）。刪除只送該筆 null。對已刪除的交易補寫 receiptUrl 不會再產生殘缺節點。
+//   5. 一次性升級 txMigrateLegacy()：把舊陣列(0,1,2…)轉成單筆節點，冪等、可多台同時執行，完成後寫入
+//      pos/meta/txSchema=2。★ 部署注意：所有裝置請同時更新；舊版(≤1.2.18)若再執行整包覆寫會洗掉新結構。
+//   6. 商品改差異同步：只上傳有變動的商品（pos/products 與 shop/products 的 multi-path update），改 1 個商品
+//      不再重寫整份目錄；兩台同時改「不同商品」不再互蓋。已知雲端內容持久化(pos_products_synced)，
+//      離線新增/修改的商品在重新連線時保留並補送（舊版被雲端覆蓋）。
+//   7. 啟動只下載一次：不再 get('pos')（連同全部交易歷史）+ 再訂閱一次；線上訂單同理（移除重複 get）。
+//   8. 常駐監看 .info/connected：斷線顯示「📴 離線・N 筆待上傳」，恢復連線立即補送；從離線啟動也能自動完成首次同步。
+//      待寫清單(pos_pending_keys)持久化。取代全域 _fbWriting（舊旗標寫入期間會丟棄所有路徑的遠端更新）。
+//   9. 單筆上傳被拒（規則 / 資料不合）時逐筆隔離重送，不會讓一筆壞資料卡住整個佇列；逾時 30 秒自動重試。
+//   [Cleanup] ooSetFilter 不再每次點擊重抓全部線上訂單（常駐監聽已即時更新）；exportCSV/importReport/
+//      clearAllData/資料檔還原改走新交易資料層。
+// ──────────────────────────────────────────────────────────
 // v1.2.18（程式碼健檢第二輪：資料遺失 / 安全性 / 一致性修正 + 重構；詳見各處 ★ v1.2.18 註解）
 //   [Security]
 //   1. renderRecentTx：交易 id / qty 未妥善轉義（線上訂單經「計入報表」後成為交易，來源是顧客可寫入的
@@ -3510,7 +3747,7 @@ function renderHoldBar(){
 //   - Firebase onValue 跳過 initial fire，防止自迴響
 //   - 分鍵追蹤寫入，避免全量覆寫
 // ══════════════════════════════════════════════════════════
-const APP_VERSION = '1.2.18';
+const APP_VERSION = '1.2.19';
 
 // 將版本號顯示於 nav brand（DOMContentLoaded 後確保元素存在）
 document.addEventListener('DOMContentLoaded', () => {
@@ -3519,14 +3756,26 @@ document.addEventListener('DOMContentLoaded', () => {
 });
 
 const FB_CFG_KEY = 'pos_firebase_cfg';
-let _fbConnected = false;
 let _fbListeners = {};
 let _fbSaveTimer = null;
-let _fbRetryTimer = null; // 寫入失敗後的重試計時器
-// ★ 防止「自迴響」：正在寫入 Firebase 期間，監聽器回呼一律忽略
-let _fbWriting = false;
-// ★ 分鍵追蹤：只寫真正變動的子路徑，避免整棵樹全量覆寫
-const _pendingSaveKeys = new Set();
+let _fbRetryTimer = null;   // 寫入失敗後的重試計時器
+let _fbSyncStarted = false; // 首次連線後的啟動流程（升級、訂閱）是否已跑過
+let _fbSaving = false, _fbSaveAgain = false;
+// ★ v1.2.19：取代舊的全域 _fbWriting 旗標。舊旗標在寫入期間（含結束後 800ms）把「所有路徑」的遠端更新一律丟棄，
+//   他機在這段時間的修改永遠不會被套用。現在只針對「本機尚有未上傳修改」或「正在上傳中」的那個路徑略過遠端回呼。
+const _inflightKeys = new Set();
+const PENDING_KEYS_KEY = 'pos_pending_keys';
+// 待寫清單持久化：離線時改的商品、關閉頁面再開啟後仍會補送（舊版放記憶體，關掉就忘了）
+const _pendingSaveKeys = new Set((()=>{try{const a=JSON.parse(localStorage.getItem(PENDING_KEYS_KEY)||'[]');return Array.isArray(a)?a:[];}catch(e){return[];}})());
+function _persistPending(){try{localStorage.setItem(PENDING_KEYS_KEY,JSON.stringify([..._pendingSaveKeys]));}catch(e){}}
+// 商品差異同步：記住「雲端 pos/products 最近一次已知內容」，只上傳有差異的商品（null = 尚未與雲端對過帳）
+const PRODS_SYNCED_KEY = 'pos_products_synced';
+let _prodsSynced = (()=>{try{const s=localStorage.getItem(PRODS_SYNCED_KEY);return s?JSON.parse(s):null;}catch(e){return null;}})();
+let _prodsSyncedTimer = null;
+function _persistSynced(){
+  clearTimeout(_prodsSyncedTimer);
+  _prodsSyncedTimer=setTimeout(()=>{try{if(_prodsSynced)localStorage.setItem(PRODS_SYNCED_KEY,JSON.stringify(_prodsSynced));}catch(e){}},1000);
+}
 
 function setFbStatus(cls, label){
   const el=document.getElementById('fb-status'), lb=document.getElementById('fb-label');
@@ -3584,127 +3833,141 @@ function clearFirebaseConfig(){
 
 // Firebase modal 已移除，不需要 openModal override
 
-// ── 從 Firebase 拉取所有資料 ──
-async function fbPullAll(){
-  if(!window._fbGet) return;
-  try{
-    setFbStatus('connecting','☁ 同步中...');
-    const snap = await window._fbGet('pos');
-    const data = snap.val() || {};
-    if(data.products)      localStorage.setItem('pos_products',      JSON.stringify(data.products));
-    if(data.product_order) localStorage.setItem(PROD_ORDER_KEY,       JSON.stringify(Array.isArray(data.product_order)?data.product_order:Object.values(data.product_order)));
-    if(data.nobc_products) localStorage.setItem('pos_nobc_products', JSON.stringify(data.nobc_products));
-    if(data.transactions){
-      const arr = Array.isArray(data.transactions) ? data.transactions : Object.values(data.transactions);
-      localStorage.setItem('pos_transactions', JSON.stringify(arr));
-    }
-    setFbStatus('connected','☁ Firebase 已連線');
-    renderProdGrid(); renderStats(); renderRecentTx();
-    showToast('Firebase 資料同步完成','ok');
-  }catch(e){
-    console.error('[Firebase pull]',e);
-    setFbStatus('error','☁ 同步失敗：'+e.message);
+// ── 啟動同步（首次連線後執行一次）──
+// ★ v1.2.19：舊版 fbPullAll() 用 get('pos') 把「整個 pos 節點（含全部交易歷史）」下載一次，
+//   接著又對商品等路徑各訂閱一次，等於每次開 App 都重複下載。現在：
+//   • 交易：只訂閱「昨天＋本週」視窗，歷史不下載
+//   • 商品 / 無條碼商品 / 排序：訂閱的第一次回呼就是初始載入（不再另外 get 一次）
+//   • 線上訂單：同理，只訂閱
+async function fbStartSync(){
+  if(_fbSyncStarted)return;_fbSyncStarted=true;
+  setFbStatus('connecting','☁ 同步中...');
+  try{await txMigrateLegacy();}catch(e){
+    console.warn('[POS] 交易結構升級失敗（20 秒後重試）:',e);_fbSyncStarted=false;setFbStatus('error','☁ 同步失敗：'+e.message);
+    setTimeout(()=>{if(_fbOnline)fbStartSync();},20000);return;
   }
-  // ★ v1.2.18：原本在檔案後段以 DOMContentLoaded 事後包裝 window.fbPullAll 才載入線上訂單；
-  //   Firebase 若在 DOMContentLoaded 之前就緒，waitFbReady 會呼叫到未包裝的版本 → 線上訂單永不載入、
-  //   新訂單提示音也不會響。改為直接寫在本體，與時序無關。
-  await loadOnlineOrders();
+  _txReady=true;
+  txListen();
+  const firsts=fbListenProducts();
+  txFlush();                                   // 補送離線期間累積的待上傳交易
+  if(_pendingSaveKeys.size)fbScheduleSave();   // 補送離線期間改過的商品
+  try{await Promise.race([Promise.all(firsts),new Promise(r=>setTimeout(r,8000))]);showToast('Firebase 資料同步完成','ok');}catch(e){}
+  updateSyncBadge();
   listenOnlineOrders();
 }
 
-// ── 即時監聽 ──
-function fbListenAll(){
-  if(!window._fbOnValue) return;
-  [['pos/products','pos_products',0],['pos/nobc_products','pos_nobc_products',1],['pos/transactions','pos_transactions',2],['pos/product_order',PROD_ORDER_KEY,3]]
-  .forEach(([path,lsKey,type])=>{
-    if(_fbListeners[path]) try{_fbListeners[path]();}catch(e){}
-    // ★ Fix: Firebase onValue 訂閱時會立即觸發一次（含當前值），
-    //   因為 fbPullAll() 剛剛已拉過全量資料，這次 initial fire 完全多餘，
-    //   用 _firstFire flag 跳過，只處理後續真正的資料變更。
-    let _firstFire = true;
-    const unsub = window._fbOnValue(path, snap=>{
-      if(_firstFire){ _firstFire=false; return; } // ★ 跳過 initial redundant fire
-      if(_fbWriting) return; // ★ 自迴響防護：本機寫入引發的回呼一律忽略
-      const val=snap.val(); if(val===null) return;
-      const toStore = (type===2||type===3) ? (Array.isArray(val)?val:Object.values(val)) : val;
-      localStorage.setItem(lsKey, JSON.stringify(toStore));
-      if(type===2){ renderStats(); renderRecentTx(); }
-      else renderProdGrid();
-    }, err=>console.warn('[Firebase listen]',err));
-    _fbListeners[path]=unsub;
-  });
+// ── 商品差異工具（比較時不受欄位順序影響：RTDB 回傳的欄位會依字母排序）──
+function _stable(o){
+  if(o===undefined)return 'u';
+  if(o===null||typeof o!=='object')return JSON.stringify(o);
+  return JSON.stringify(o,Object.keys(o).sort());
+}
+// 回傳「把 base 變成 next」所需的 multi-path 更新：有差異者給新值、next 沒有者給 null
+function _catalogDiff(base,next){
+  const upd={},has=Object.prototype.hasOwnProperty;
+  for(const k of Object.keys(next))if(_stable(base[k])!==_stable(next[k]))upd[k]=next[k];
+  for(const k of Object.keys(base))if(!has.call(next,k))upd[k]=null;
+  return upd;
+}
+const _fbKeyOk=k=>k.length>0&&k.length<700&&!/[.#$\[\]\/\u0000-\u001f\u007f]/.test(k);
+
+function fbListenProducts(){
+  const specs=[
+    ['pos/products',onRemoteProducts],
+    ['pos/nobc_products',v=>onRemoteArray('nobc_products',v)],
+    ['pos/product_order',v=>onRemoteArray('product_order',v)],
+  ];
+  return specs.map(([path,fn])=>new Promise(resolve=>{
+    if(_fbListeners[path]){try{_fbListeners[path]();}catch(e){}}
+    let first=true;
+    _fbListeners[path]=window._fbOnValue(path,snap=>{
+      try{fn(snap.val());}catch(e){console.warn('[POS] apply '+path,e);}
+      if(first){first=false;resolve();}
+    },err=>{console.warn('[Firebase listen]',err);resolve();});
+  }));
+}
+// 收到雲端商品快照：雲端為準，但「本機尚未上傳的修改」（與上次對帳內容有差異的商品）保留並補送。
+// 舊版是整包覆蓋本機：離線時新增/修改的商品會被雲端舊資料蓋掉。
+function onRemoteProducts(val){
+  const remote=(val&&typeof val==='object'&&!Array.isArray(val))?val:null;
+  const local=getProds();
+  let target;
+  if(_prodsSynced===null){
+    if(remote===null){_prodsSynced={};_persistSynced();return;} // 雲端還是空的：保留本機
+    target=remote;                                              // 首次對帳：雲端為準
+  }else{
+    target={...(remote||{})};
+    const dirty=_catalogDiff(_prodsSynced,local);                // 本機相對上次對帳的修改
+    for(const [k,v] of Object.entries(dirty)){if(v===null)delete target[k];else target[k]=v;}
+  }
+  _prodsSynced=remote?JSON.parse(JSON.stringify(remote)):{};
+  _persistSynced();
+  if(Object.keys(_catalogDiff(local,target)).length){
+    if(lsSet('pos_products',JSON.stringify(target))){getProdOrder(target);renderProdGrid();}
+  }
+  if(Object.keys(_catalogDiff(_prodsSynced,target)).length)fbScheduleSave('products'); // 還有本機修改要上傳
+}
+function onRemoteArray(key,val){
+  if(_pendingSaveKeys.has(key)||_inflightKeys.has(key))return; // 本機有尚未上傳的修改：以本機為準，上傳後雲端即一致
+  if(val===null)return;                                        // 雲端為空：保留本機（與舊版一致）
+  const arr=Array.isArray(val)?val:Object.values(val);
+  const lsKey=key==='nobc_products'?'pos_nobc_products':PROD_ORDER_KEY;
+  const next=JSON.stringify(arr);
+  if(localStorage.getItem(lsKey)===next)return;
+  if(lsSet(lsKey,next))renderProdGrid();
 }
 
-// ── 寫入 Firebase（防抖 600ms，分鍵寫入）──
-// key = 'products' | 'nobc_products' | 'transactions' | 'product_order'
-// 傳入 key 時只把該路徑加入待寫清單；600ms 內不再有新變動才批次寫入，
-// 且只寫真正變動的子路徑，避免整棵樹全量覆寫觸發所有監聽器。
+
+// ── 寫入 Firebase（防抖 600ms，分鍵寫入；商品為差異寫入）──
+// key = 'products' | 'nobc_products' | 'product_order'（交易不走這裡，見 txFlush）
 function fbScheduleSave(key){
-  if(!_fbConnected||!window._fbSet) return;
-  if(key) _pendingSaveKeys.add(key);
+  if(key){_pendingSaveKeys.add(key);_persistPending();}
+  if(!_fbInit||!_fbOnline||!window._fbSet)return; // 離線：留在待寫清單（已持久化），恢復連線時補送
   clearTimeout(_fbSaveTimer);
-  _fbSaveTimer=setTimeout(async()=>{
-    // 若沒有指定 key（舊呼叫點），預設全部寫
-    const keys = _pendingSaveKeys.size
-      ? [..._pendingSaveKeys]
-      : ['products','nobc_products','transactions','product_order'];
-    _pendingSaveKeys.clear();
-    clearTimeout(_fbRetryTimer);
-
-    setFbStatus('connecting','☁ 儲存中...');
-    // ★ 設旗標：讓監聽器忽略自己引發的回呼（防自迴響）
-    _fbWriting = true;
-    try{
-      const now = new Date().toISOString();
-      const needProds  = keys.includes('products');
-      const needNobc   = keys.includes('nobc_products');
-      const needTx     = keys.includes('transactions');
-      const needOrder  = keys.includes('product_order');
-
-      const prods     = (needProds||needOrder) ? getProds()     : null;
-      const nobcProds = needNobc               ? getNobcProds() : null;
-      const txList    = needTx                 ? getTx()        : null;
-      const prodOrder = needOrder              ? getProdOrder(prods) : null;
-
-      // ── 1. pos/ 路徑：只寫有變動的子節點 ──
-      const posWrites = [];
-      if(needProds)  posWrites.push(window._fbSet('pos/products',      prods));
-      if(needNobc)   posWrites.push(window._fbSet('pos/nobc_products', nobcProds));
-      if(needTx)     posWrites.push(window._fbSet('pos/transactions',  txList));
-      if(needOrder)  posWrites.push(window._fbSet('pos/product_order', prodOrder));
-      posWrites.push(window._fbSet('pos/updatedAt', now));
-      await Promise.all(posWrites);
-
-      // ── 2. shop/ 路徑（供客戶端 Shop 系統使用）──
-      const shopWrites = [];
-      if(needProds) shopWrites.push(window._fbSet('shop/products',     prods));
-      if(needNobc)  shopWrites.push(window._fbSet('shop/nobc_products', nobcProds));
-      if(needProds||needNobc){
-        const p = prods || getProds();
-        const n = nobcProds || getNobcProds();
-        shopWrites.push(window._fbSet('shop/meta',{
-          updatedAt: now,
-          productCount: Object.keys(p).length,
-          nobcCount: n.length,
-        }));
-      }
-      if(shopWrites.length) await Promise.all(shopWrites);
-
-      setFbStatus('connected','☁ Firebase 已連線');
-    }catch(e){
-      console.error('[Firebase save]',e);
-      setFbStatus('error','☁ 儲存失敗：'+e.message);
-      // ★ v1.2.18：失敗的路徑重新排回佇列並於 15 秒後重試。
-      //   舊版在寫入前就已清空 _pendingSaveKeys，失敗後這批變更不會再被同步，
-      //   必須等下一次剛好改到同一類資料才會補上（營業日最後一筆交易可能永遠沒上雲）。
-      keys.forEach(k=>_pendingSaveKeys.add(k));
-      clearTimeout(_fbRetryTimer);
-      _fbRetryTimer=setTimeout(()=>{ if(_pendingSaveKeys.size) fbScheduleSave(); },15000);
-    } finally {
-      // 略延遲才清旗標，確保 Firebase push 的 listener 回呼都已被忽略
-      setTimeout(()=>{ _fbWriting = false; }, 800);
-    }
-  },600);
+  _fbSaveTimer=setTimeout(_fbFlushSave,600);
+}
+// 只上傳有差異的商品到 pos/products 與 shop/products（multi-path update）。
+// 舊版每次修改任何一個商品，都把「整份目錄」各寫一次；現在改一個商品只送那一個，
+// 兩台裝置同時改「不同商品」也不再互相覆蓋。
+async function _pushProducts(){
+  const local=getProds();
+  const all=_catalogDiff(_prodsSynced||{},local),upd={};
+  for(const [k,v] of Object.entries(all)){if(_fbKeyOk(k))upd[k]=v;else console.warn('[POS] 略過不合法的 Firebase 鍵值:',k);}
+  if(Object.keys(upd).length)await Promise.all([window._fbUpdate('pos/products',upd),window._fbUpdate('shop/products',upd)]);
+  _prodsSynced=JSON.parse(JSON.stringify(local));_persistSynced();
+}
+async function _fbFlushSave(){
+  if(!_fbInit||!_fbOnline||!window._fbSet)return;
+  if(_fbSaving){_fbSaveAgain=true;return;}
+  let keys=[..._pendingSaveKeys];
+  // 尚未與雲端對過帳就不可上傳商品（否則可能用本機的示範商品蓋掉雲端）；對帳完成後 onRemoteProducts 會再觸發
+  if(_prodsSynced===null)keys=keys.filter(k=>k!=='products');
+  if(!keys.length)return;
+  _fbSaving=true;
+  keys.forEach(k=>{_pendingSaveKeys.delete(k);_inflightKeys.add(k);});_persistPending();
+  setFbStatus('connecting','☁ 儲存中...');
+  let ok=false;
+  try{
+    const now=new Date().toISOString(),writes=[];
+    if(keys.includes('products'))await _pushProducts();
+    if(keys.includes('nobc_products')){const a=getNobcProds();writes.push(window._fbSet('pos/nobc_products',a),window._fbSet('shop/nobc_products',a));}
+    if(keys.includes('product_order'))writes.push(window._fbSet('pos/product_order',getProdOrder()));
+    if(keys.includes('products')||keys.includes('nobc_products'))
+      writes.push(window._fbSet('shop/meta',{updatedAt:now,productCount:Object.keys(getProds()).length,nobcCount:getNobcProds().length}));
+    writes.push(window._fbSet('pos/updatedAt',now));
+    await Promise.all(writes);
+    ok=true;
+  }catch(e){
+    console.error('[Firebase save]',e);
+    setFbStatus('error','☁ 儲存失敗：'+e.message);
+    // 失敗的路徑排回佇列並於 15 秒後重試（v1.2.18 起）
+    keys.forEach(k=>_pendingSaveKeys.add(k));_persistPending();
+    clearTimeout(_fbRetryTimer);_fbRetryTimer=setTimeout(()=>fbScheduleSave(),15000);
+  }finally{
+    keys.forEach(k=>_inflightKeys.delete(k));_fbSaving=false;
+    if(ok)updateSyncBadge();
+    if(_fbSaveAgain){_fbSaveAgain=false;fbScheduleSave();}
+  }
 }
 
 // ── 等待 module 就緒後連線 ──
@@ -3715,39 +3978,24 @@ function waitFbReady(cb){
 }
 
 waitFbReady(async()=>{
-  if(window._fbNeedSetup){
-    setFbStatus('off','☁ 點擊設定 Firebase');
-    document.getElementById('fb-status').style.cursor='pointer';
-    document.getElementById('fb-status').onclick=()=>openModal('m-firebase');
-    return;
-  }
+  const st=document.getElementById('fb-status');
+  const openCfg=()=>{if(st){st.style.cursor='pointer';st.onclick=()=>openModal('m-firebase');}};
+  if(window._fbNeedSetup){setFbStatus('off','☁ 點擊設定 Firebase');openCfg();return;}
+  _fbInit=true;
   setFbStatus('connecting','☁ 連線中...');
-  try{
-    // 等待 .info/connected 為 true（Firebase 真正連線，不是初始的 false）
-    await new Promise((resolve, reject)=>{
-      const t = setTimeout(()=>reject(new Error('timeout')), 12000);
-      const unsub = window._fbOnValue('.info/connected', snap=>{
-        if(snap.val() === true){   // ← 必須是 true 才算連線成功
-          clearTimeout(t);
-          unsub();
-          resolve();
-        }
-        // val() === false 是初始狀態，繼續等待
-      }, err=>{ clearTimeout(t); reject(err); });
-    });
-    _fbConnected=true;
-    setFbStatus('connected','☁ Firebase 已連線');
-    await fbPullAll();
-    fbListenAll();
-    document.getElementById('fb-status').style.cursor='pointer';
-    document.getElementById('fb-status').onclick=()=>openModal('m-firebase');
-  }catch(e){
-    console.error('[Firebase init]',e);
-    setFbStatus('error','☁ 連線失敗：'+e.message);
-    showToast('Firebase 連線失敗，使用本地資料','err');
-    document.getElementById('fb-status').style.cursor='pointer';
-    document.getElementById('fb-status').onclick=()=>openModal('m-firebase');
-  }
+  openCfg();
+  // ★ v1.2.19：常駐監看連線狀態。舊版只在啟動時等一次 .info/connected===true，12 秒內沒連上就放棄，
+  //   之後即使網路恢復也不會再同步，離線期間的修改也不會補送。現在：斷線 → 顯示離線與待上傳筆數；
+  //   恢復 → 立即補送交易與商品；從離線狀態啟動也能在連上後自動完成首次同步。
+  window._fbOnValue('.info/connected',snap=>{
+    const on=snap.val()===true;
+    if(on===_fbOnline)return;
+    _fbOnline=on;updateSyncBadge();
+    if(!on)return;
+    if(!_fbSyncStarted)fbStartSync();
+    else{txFlush();if(_pendingSaveKeys.size)fbScheduleSave();}
+  },err=>{console.error('[Firebase init]',err);setFbStatus('error','☁ 連線失敗：'+err.message);});
+  setTimeout(()=>{if(!_fbOnline){setFbStatus('error','📴 離線（使用本機資料）');showToast('Firebase 連線失敗，使用本地資料','err');}},12000);
 });
 
 // ══════════════════════════════════════════════════════════
@@ -3769,17 +4017,6 @@ function fmtDateTh(iso){
   }catch(e){ return iso||''; }
 }
 
-async function loadOnlineOrders(){
-  if(!window._fbGet){ renderOnlineOrders(); return; }
-  try{
-    const snap = await window._fbGet('shop/online_orders');
-    _onlineOrders = snap && snap.val()
-      ? Object.values(snap.val()).filter(o=>o&&o.id).sort((a,b)=>new Date(b.date)-new Date(a.date))
-      : [];
-  }catch(e){ console.warn('[POS] loadOnlineOrders:',e); }
-  renderOnlineOrders();
-  updateOnlineBadge();
-}
 
 function listenOnlineOrders(){
   if(!window._fbOnValue) return;
@@ -3815,11 +4052,8 @@ function updateOnlineBadge(){
 /* 統計按鈕切換 filter：點擊待處理時同時重新拉取最新訂單 */
 function ooSetFilter(f){
   _ooFilter = f;
-  if(f === 'pending'){
-    loadOnlineOrders(); // 自動刷新
-  } else {
-    renderOnlineOrders();
-  }
+  // ★ v1.2.19：常駐監聽 (listenOnlineOrders) 已即時更新資料，不需每次點擊重抓全部訂單
+  renderOnlineOrders();
 }
 
 function renderOnlineOrders(){
@@ -4060,11 +4294,9 @@ async function executeReportOrder(orderId){
     subtotal: orderTotal,
     total:    orderTotal,
   };
-  const txList = getTx();
-  // 防止重複計入
-  if(!txList.find(t=>t.id===tx.id)){
-    txList.push(tx);
-    if(!saveTx(txList)) return; // 儲存失敗（已提示）→ 不可繼續標記為已計入
+  // 防止重複計入（本機視窗內以 id 比對；本機只保留近期交易）
+  if(!getTx().some(t=>t.id===tx.id)){
+    if(!txPut(tx)) return; // 儲存失敗（已提示）→ 不可繼續標記為已計入
   }
 
   // 2. 若有會員，移至該會員訂單歷史（Firebase）
